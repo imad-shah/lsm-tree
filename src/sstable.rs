@@ -72,7 +72,7 @@ impl SsTable {
             }
         }
 
-        Ok(SsTable { records: decoded })
+        Ok(Self { records: decoded })
     }
 
     /// Looks up `key` at snapshot `read_seq` in this table
