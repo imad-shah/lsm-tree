@@ -30,7 +30,7 @@ use std::num::TryFromIntError;
 
 /// Size of the record header
 /// 1 byte kind + 8 bytes seq + 4 byte key_len + 4 byte value_len
-const HEADER_LEN: usize = 17;
+const HEADER_SIZE: usize = 17;
 
 /// Kind byte for a record holding a live value
 const KIND_VALUE: u8 = 0x00;
@@ -40,7 +40,7 @@ const KIND_TOMBSTONE: u8 = 0x01;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DecodeError {
-    /// Input is non-empty but shorter than [`HEADER_LEN`]
+    /// Input is non-empty but shorter than [`HEADER_SIZE`]
     TruncatedHeader,
     /// The header promises more key/value bytes than the input has
     TruncatedPayload,
@@ -91,7 +91,7 @@ pub(crate) fn encode(key: &InternalKey, entry: &Entry) -> Result<Vec<u8>, TryFro
 fn decode_header(input: &[u8]) -> Result<Option<(u8, u64, u32, u32)>, DecodeError> {
     if input.is_empty() {
         Ok(None)
-    } else if input.len() < HEADER_LEN {
+    } else if input.len() < HEADER_SIZE {
         Err(DecodeError::TruncatedHeader)
     } else {
         // 1 byte
@@ -114,7 +114,7 @@ fn decode_header(input: &[u8]) -> Result<Option<(u8, u64, u32, u32)>, DecodeErro
 /// - `Ok(Some((record, consumed)))`: a full record was read, `consumed` is the number
 ///   of bytes it occupied
 /// - `Ok(None)`: `input` is empty
-/// - `Err(TruncatedHeader)`: header fewer than [`HEADER_LEN`] (17) bytes, so it's incomplete
+/// - `Err(TruncatedHeader)`: header fewer than [`HEADER_SIZE`] (17) bytes, so it's incomplete
 /// - `Err(UnknownKind(k))`: the kind byte is not `0x00` or `0x01`
 /// - `Err(InvalidTombstone)`: a tombstone header with `value_len != 0`
 /// - `Err(LengthOverflow)`: the lengths don't fit in `usize`
@@ -133,7 +133,7 @@ pub(crate) fn decode(input: &[u8]) -> Result<Option<(Record, usize)>, DecodeErro
     let key_len = usize::try_from(key_len).map_err(|_| DecodeError::LengthOverflow)?;
     let value_len = usize::try_from(value_len).map_err(|_| DecodeError::LengthOverflow)?;
 
-    let key_end = HEADER_LEN
+    let key_end = HEADER_SIZE
         .checked_add(key_len)
         .ok_or(DecodeError::LengthOverflow)?;
 
@@ -154,7 +154,7 @@ pub(crate) fn decode(input: &[u8]) -> Result<Option<(Record, usize)>, DecodeErro
         Entry::Value(input[key_end..value_end].to_vec())
     };
     let key = InternalKey {
-        user_key: input[HEADER_LEN..key_end].to_vec(),
+        user_key: input[HEADER_SIZE..key_end].to_vec(),
         seq,
     };
     let record = Record { key, entry };
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn encode_empty_key_and_value_has_zero_lengths() {
         let res = encode(&ikey(b"", 0), &val(b"")).unwrap();
-        let expected: Vec<u8> = vec![0x00; HEADER_LEN];
+        let expected: Vec<u8> = vec![0x00; HEADER_SIZE];
         assert_eq!(res, expected);
     }
 
@@ -276,18 +276,18 @@ mod tests {
 
     #[test]
     fn decode_header_zero_header_returns_zeros() {
-        let input = [0x00; HEADER_LEN];
+        let input = [0x00; HEADER_SIZE];
         assert_eq!(decode_header(&input), Ok(Some((0, 0, 0, 0))));
     }
 
     #[test]
     fn decode_header_rejects_partial_header() {
-        for len in 1..HEADER_LEN {
-            let input = vec![0_u8; len];
+        for size in 1..HEADER_SIZE {
+            let input = vec![0_u8; size];
             assert_eq!(
                 decode_header(&input),
                 Err(DecodeError::TruncatedHeader),
-                "header length {len} should be rejected",
+                "header size {size} should be rejected",
             );
         }
     }
@@ -343,19 +343,19 @@ mod tests {
 
     #[test]
     fn decode_rejects_partial_header() {
-        for len in 1..HEADER_LEN {
-            let input = vec![0_u8; len];
+        for size in 1..HEADER_SIZE {
+            let input = vec![0_u8; size];
             assert_eq!(
                 decode(&input),
                 Err(DecodeError::TruncatedHeader),
-                "header length {len} should be rejected",
+                "header size {size} should be rejected",
             );
         }
     }
 
     #[test]
     fn decode_empty_key_and_value() {
-        let input = [0x00; HEADER_LEN];
+        let input = [0x00; HEADER_SIZE];
         assert_eq!(
             decode(&input),
             Ok(Some((
@@ -363,7 +363,7 @@ mod tests {
                     key: ikey(b"", 0),
                     entry: val(b""),
                 },
-                HEADER_LEN
+                HEADER_SIZE
             )))
         );
     }
@@ -503,7 +503,7 @@ mod tests {
                 entry: val(b""),
             }
         );
-        assert_eq!(consumed, HEADER_LEN);
+        assert_eq!(consumed, HEADER_SIZE);
 
         let rest = &input[consumed..];
         let (second, consumed) = decode(rest).unwrap().unwrap();
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn decode_tombstone_with_empty_key() {
-        let mut input = vec![0x00; HEADER_LEN];
+        let mut input = vec![0x00; HEADER_SIZE];
         input[0] = 0x01;
         assert_eq!(
             decode(&input),
@@ -579,7 +579,7 @@ mod tests {
                     key: ikey(b"", 0),
                     entry: Entry::Tombstone,
                 },
-                HEADER_LEN
+                HEADER_SIZE
             )))
         );
     }
@@ -587,7 +587,7 @@ mod tests {
     #[test]
     fn decode_rejects_unknown_kind() {
         for kind in [0x02_u8, 0x7f, 0xff] {
-            let mut input = vec![0x00; HEADER_LEN];
+            let mut input = vec![0x00; HEADER_SIZE];
             input[0] = kind;
             assert_eq!(
                 decode(&input),
