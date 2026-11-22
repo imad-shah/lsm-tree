@@ -13,6 +13,8 @@ Every write gets a sequence number and is kept as a new version, so reads can se
 ├── decisions/
 └── src/
     ├── lib.rs        # module declarations
+    ├── block.rs      # sorted records + offsets + checksum
+    ├── checksum.rs   # crc32c
     ├── engine.rs     # put/get/remove/scan, flush, compaction with version cleanup
     ├── entry.rs      # a value or a tombstone
     ├── keys.rs       # internal key (user key + sequence number) and its ordering
