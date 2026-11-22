@@ -1,3 +1,4 @@
+mod block;
 mod checksum;
 mod engine;
 mod entry;
