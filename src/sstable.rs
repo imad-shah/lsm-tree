@@ -28,6 +28,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::num::TryFromIntError;
 use std::path::Path;
+mod block;
+mod builder;
+mod format;
 
 #[derive(Debug)]
 pub(crate) enum SsTableWriteError {

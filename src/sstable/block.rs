@@ -27,10 +27,10 @@ use crate::record::{self, Record};
 use std::num::TryFromIntError;
 
 /// Size of one offset, of `n`, and of the checksum
-const U32_LEN: usize = 4;
+const U32_SIZE: usize = 4;
 
 /// Size of `n` plus the checksum at the end of every block
-const TRAILER_LEN: usize = 2 * U32_LEN;
+const TRAILER_SIZE: usize = 2 * U32_SIZE;
 
 /// Builds a block one record at a time
 #[derive(Default)]
@@ -75,7 +75,7 @@ impl BlockBuilder {
     pub(crate) fn add(&mut self, key: &InternalKey, entry: &Entry) -> Result<(), BlockError> {
         let encoded = record::encode(key, entry).map_err(BlockError::TooLarge)?;
         self.offsets
-            .push(u32::try_from(self.records_len()).map_err(BlockError::TooLarge)?);
+            .push(u32::try_from(self.records_size()).map_err(BlockError::TooLarge)?);
         self.buf.extend_from_slice(&encoded);
         Ok(())
     }
@@ -103,7 +103,7 @@ impl BlockBuilder {
     }
 
     /// Size of the encoded records so far, not counting what [`BlockBuilder::finish`] adds
-    pub(crate) fn records_len(&self) -> usize {
+    pub(crate) fn records_size(&self) -> usize {
         self.buf.len()
     }
 
@@ -149,24 +149,24 @@ impl Block {
     ///   offsets aren't strictly increasing from 0
     pub(crate) fn decode(bytes: Vec<u8>) -> Result<Self, BlockError> {
         let size = bytes.len();
-        if size < TRAILER_LEN {
+        if size < TRAILER_SIZE {
             return Err(BlockError::TooShort);
         }
 
-        let checksum = read_u32(&bytes, size - U32_LEN);
-        if checksum::crc32c(&bytes[..size - U32_LEN]) != checksum {
+        let checksum = read_u32(&bytes, size - U32_SIZE);
+        if checksum::crc32c(&bytes[..size - U32_SIZE]) != checksum {
             return Err(BlockError::ChecksumMismatch);
         }
-        let n = read_u32(&bytes, size - TRAILER_LEN) as usize;
+        let n = read_u32(&bytes, size - TRAILER_SIZE) as usize;
 
-        let offsets_len = n.checked_mul(U32_LEN).ok_or(BlockError::BadOffsets)?;
-        let offsets_start = (size - TRAILER_LEN)
-            .checked_sub(offsets_len)
+        let offsets_size = n.checked_mul(U32_SIZE).ok_or(BlockError::BadOffsets)?;
+        let offsets_start = (size - TRAILER_SIZE)
+            .checked_sub(offsets_size)
             .ok_or(BlockError::BadOffsets)?;
 
         let mut prev: Option<usize> = None;
         for i in 0..n {
-            let offset = read_u32(&bytes, offsets_start + i * U32_LEN) as usize;
+            let offset = read_u32(&bytes, offsets_start + i * U32_SIZE) as usize;
             let in_order = match prev {
                 None => offset == 0,
                 Some(p) => offset > p,
@@ -219,7 +219,7 @@ impl Block {
 
     /// Reads offset i from the offsets array
     fn offset(&self, i: usize) -> usize {
-        read_u32(&self.data, self.offsets_start + i * U32_LEN) as usize
+        read_u32(&self.data, self.offsets_start + i * U32_SIZE) as usize
     }
 
     /// Finds the first record with a key at or after `target`, or `None` if every key
@@ -262,7 +262,7 @@ impl Block {
 ///
 /// Panics if there aren't 4 bytes left, so callers check bounds first
 fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + U32_LEN].try_into().unwrap())
+    u32::from_le_bytes(bytes[at..at + U32_SIZE].try_into().unwrap())
 }
 
 #[cfg(test)]
@@ -342,17 +342,17 @@ mod tests {
     }
 
     #[test]
-    fn builder_tracks_records_len_and_is_empty() {
+    fn builder_tracks_records_size_and_is_empty() {
         let mut b = BlockBuilder::new();
         assert!(b.is_empty());
-        assert_eq!(b.records_len(), 0);
+        assert_eq!(b.records_size(), 0);
         b.add(&ikey(b"fig", 7), &val(b"sweet")).unwrap();
         assert!(!b.is_empty());
-        assert_eq!(b.records_len(), 25);
+        assert_eq!(b.records_size(), 25);
         b.add(&ikey(b"fig", 3), &val(b"sour")).unwrap();
-        assert_eq!(b.records_len(), 49);
+        assert_eq!(b.records_size(), 49);
         b.add(&ikey(b"kiwi", 5), &Entry::Tombstone).unwrap();
-        assert_eq!(b.records_len(), 70);
+        assert_eq!(b.records_size(), 70);
     }
 
     #[test]
@@ -437,10 +437,10 @@ mod tests {
 
     #[test]
     fn decode_rejects_inputs_under_8_bytes() {
-        for len in 0..TRAILER_LEN {
+        for size in 0..TRAILER_SIZE {
             assert!(
-                matches!(Block::decode(vec![0u8; len]), Err(BlockError::TooShort)),
-                "len {len}"
+                matches!(Block::decode(vec![0u8; size]), Err(BlockError::TooShort)),
+                "size {size}"
             );
         }
     }
