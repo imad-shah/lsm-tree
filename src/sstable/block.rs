@@ -29,7 +29,8 @@ use std::num::TryFromIntError;
 /// Size of one offset, of `n`, and of the checksum
 const U32_SIZE: usize = 4;
 
-/// Size of `n` plus the checksum at the end of every block
+/// Size of `n` plus the checksum, so `n` starts this many bytes before the end of the
+/// block
 const TRAILER_SIZE: usize = 2 * U32_SIZE;
 
 /// Builds a block one record at a time
