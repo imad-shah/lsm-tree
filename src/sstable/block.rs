@@ -287,7 +287,7 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{ikey, val};
+    use crate::test_util::{ikey, rec, val};
 
     #[test]
     fn seek_finds_correct_record() {
@@ -361,13 +361,6 @@ mod tests {
         bytes.truncate(bytes.len() - 4);
         let crc = checksum::crc32c(bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
-    }
-
-    fn rec(k: &[u8], seq: u64, e: Entry) -> Record {
-        Record {
-            key: ikey(k, seq),
-            entry: e,
-        }
     }
 
     #[test]
