@@ -24,8 +24,9 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     ├── sstable/
     │   ├── block.rs    # sorted records + offsets + checksum
     │   ├── builder.rs  # writes records into data blocks, then index and footer
-    │   └── format.rs   # block handle and footer encoding
-    ├── test_util.rs  # shared test helpers for building InternalKey and Entry values
+    │   ├── format.rs   # block handle and footer encoding
+    │   └── reader.rs   # opens a table, point lookups, and block-by-block iteration
+    ├── test_util.rs  # shared test helpers for building InternalKey, Entry, and Record values
     └── visible.rs    # picks the version of each key visible at a sequence number
 ```
 
