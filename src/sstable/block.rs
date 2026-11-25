@@ -200,7 +200,7 @@ impl Block {
     /// `offsets_start` for the last record)
     ///
     /// Returns [`BlockError::BadOffsets`] if the record doesn't fill that space exactly
-    fn record_at(&self, i: usize) -> Result<Record, BlockError> {
+    pub(crate) fn record_at(&self, i: usize) -> Result<Record, BlockError> {
         debug_assert!(
             i < self.n,
             "record index {i} out of range for {} records",
@@ -231,26 +231,44 @@ impl Block {
     /// `seq <= read_seq`, or on the next user key if there isn't one. Callers need to
     /// check that the user key matches
     ///
-    /// This is a binary search, so it only decodes about log2(n) records
+    /// Same search as [`Block::seek_pos`], then decodes the record it lands on
     ///
     /// # Errors
     ///
     /// Returns [`BlockError::BadOffsets`] or [`BlockError::Decode`] if a record it
     /// touches is bad
     pub(crate) fn seek(&self, target: &InternalKey) -> Result<Option<Record>, BlockError> {
+        let pos = self.seek_pos(target)?;
+        if pos == self.len() {
+            return Ok(None);
+        }
+        Ok(Some(self.record_at(pos)?))
+    }
+
+    /// Finds the position of the first record with a key at or after `target`, or
+    /// [`Block::len`] if every key is smaller
+    ///
+    /// Useful when the caller wants to keep walking from that record. [`Block::seek`]
+    /// hands back the record itself
+    ///
+    /// This is a binary search, so it only decodes about log2(n) records
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockError::BadOffsets`] or [`BlockError::Decode`] if a record it
+    /// touches is bad
+    pub(crate) fn seek_pos(&self, target: &InternalKey) -> Result<usize, BlockError> {
         let (mut lo, mut hi) = (0, self.len());
-        let mut found: Option<Record> = None;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let record = self.record_at(mid)?;
             if &record.key >= target {
-                found = Some(record);
                 hi = mid;
             } else {
                 lo = mid + 1;
             }
         }
-        Ok(found)
+        Ok(lo)
     }
 
     /// Every record in order, decoded one at a time
@@ -300,6 +318,27 @@ mod tests {
         );
 
         assert_eq!(decoded.seek(&ikey(b"zebra", 1)).unwrap(), None);
+    }
+
+    #[test]
+    fn seek_pos_returns_lower_bound_position() {
+        // [fig@7, fig@3, kiwi@5]
+        let block = Block::decode(three_record_block()).unwrap();
+        for (target, want) in [
+            (ikey(b"apple", 1), 0),
+            (ikey(b"fig", 7), 0),
+            // fig@7 is too new for seq 5
+            (ikey(b"fig", 5), 1),
+            (ikey(b"fig", 1), 2),
+            (ikey(b"kiwi", 5), 2),
+            // nothing is >= target, so it's len()
+            (ikey(b"kiwi", 1), 3),
+            (ikey(b"zebra", 1), 3),
+        ] {
+            assert_eq!(block.seek_pos(&target).unwrap(), want, "{target:?}");
+        }
+        let empty = Block::decode(BlockBuilder::new().finish().unwrap()).unwrap();
+        assert_eq!(empty.seek_pos(&ikey(b"a", 1)).unwrap(), 0);
     }
 
     fn three_record_block() -> Vec<u8> {
