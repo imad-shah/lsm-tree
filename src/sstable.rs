@@ -31,6 +31,7 @@ use std::path::Path;
 mod block;
 mod builder;
 mod format;
+mod reader;
 
 #[derive(Debug)]
 pub(crate) enum SsTableWriteError {
