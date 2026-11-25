@@ -195,6 +195,17 @@ impl SsTableBuilder {
         })
     }
 
+    /// Roughly how many bytes this table will take on disk, so the caller can decide
+    /// when to stop adding to this one and start a new one
+    ///
+    /// It's an estimate because it leaves out the current block's offsets and trailer,
+    /// the metaindex, the index, and the footer. That's fine, because compaction only
+    /// needs to know roughly how big the file is getting to decide when to start the
+    /// next one
+    pub(crate) fn estimated_size(&self) -> u64 {
+        self.offset + self.data_block.records_size() as u64
+    }
+
     /// Writes the current data block and adds its last key and handle to the index
     fn cut_data_block(&mut self) -> Result<(), SsTableBuilderError> {
         debug_assert!(!self.data_block.is_empty());
@@ -274,7 +285,7 @@ mod tests {
     /// in order
     fn build_and_parse(target: usize, records: &[(InternalKey, Entry)]) -> (SsTableMeta, Parsed) {
         let dir = tempdir().unwrap();
-        let fp = dir.path().join("t.sst");
+        let fp = dir.path().join("sstable.sst");
         let mut builder = SsTableBuilder::new(&fp, target).unwrap();
         for (key, entry) in records {
             builder.add(key, entry).unwrap();
@@ -357,7 +368,7 @@ mod tests {
     #[test]
     fn finish_with_no_records_is_empty() {
         let dir = tempdir().unwrap();
-        let fp = dir.path().join("t.sst");
+        let fp = dir.path().join("sstable.sst");
         let builder = SsTableBuilder::new(&fp, 40).unwrap();
         assert!(matches!(builder.finish(), Err(SsTableBuilderError::Empty)));
         // `new` already created the file, so it's left behind empty for the caller to remove
@@ -365,9 +376,34 @@ mod tests {
     }
 
     #[test]
+    fn estimated_size_counts_written_and_open_bytes() {
+        let dir = tempdir().unwrap();
+        let fp = dir.path().join("sstable.sst");
+        let mut builder = SsTableBuilder::new(&fp, 40).unwrap();
+        assert_eq!(builder.estimated_size(), 0);
+
+        // apple -> red is 25 B, still in the open block
+        builder.add(&ikey(b"apple", 3), &val(b"red")).unwrap();
+        assert_eq!(builder.estimated_size(), 25);
+
+        // banana -> yellow makes 54 B, so the block is cut and written with its
+        // offsets (8 B) and trailer (8 B), 70 B in total
+        builder.add(&ikey(b"banana", 1), &val(b"yellow")).unwrap();
+        assert_eq!(builder.estimated_size(), 70);
+
+        // grape -> purple is 28 B in the new open block
+        builder.add(&ikey(b"grape", 2), &val(b"purple")).unwrap();
+        assert_eq!(builder.estimated_size(), 98);
+
+        // finish adds what the estimate leaves out
+        let meta = builder.finish().unwrap();
+        assert!(meta.file_size > 98);
+    }
+
+    #[test]
     fn new_refuses_to_overwrite_an_existing_file() {
         let dir = tempdir().unwrap();
-        let fp = dir.path().join("t.sst");
+        let fp = dir.path().join("sstable.sst");
         let mut builder = SsTableBuilder::new(&fp, 40).unwrap();
         builder.add(&ikey(b"apple", 1), &val(b"red")).unwrap();
         builder.finish().unwrap();
@@ -473,7 +509,7 @@ mod tests {
     #[should_panic(expected = "ascending order")]
     fn out_of_order_add_panics_in_debug() {
         let dir = tempdir().unwrap();
-        let mut builder = SsTableBuilder::new(&dir.path().join("t.sst"), 40).unwrap();
+        let mut builder = SsTableBuilder::new(&dir.path().join("sstable.sst"), 40).unwrap();
         builder.add(&ikey(b"banana", 1), &val(b"yellow")).unwrap();
         let _ = builder.add(&ikey(b"apple", 1), &val(b"red"));
     }
@@ -483,7 +519,7 @@ mod tests {
     #[should_panic(expected = "ascending order")]
     fn duplicate_key_add_panics_in_debug() {
         let dir = tempdir().unwrap();
-        let mut builder = SsTableBuilder::new(&dir.path().join("t.sst"), 40).unwrap();
+        let mut builder = SsTableBuilder::new(&dir.path().join("sstable.sst"), 40).unwrap();
         builder.add(&ikey(b"apple", 1), &val(b"red")).unwrap();
         let _ = builder.add(&ikey(b"apple", 1), &val(b"green"));
     }
