@@ -60,6 +60,10 @@ impl MemTable {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&InternalKey, &Entry)> {
         self.store.iter()
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.store.is_empty()
+    }
 }
 
 #[cfg(test)]
