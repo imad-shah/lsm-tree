@@ -317,7 +317,7 @@ mod tests {
             })
         );
 
-        assert_eq!(decoded.seek(&ikey(b"zebra", 1)).unwrap(), None);
+        assert_eq!(decoded.seek(&ikey(b"watermelon", 1)).unwrap(), None);
     }
 
     #[test]
@@ -333,7 +333,7 @@ mod tests {
             (ikey(b"kiwi", 5), 2),
             // nothing is >= target, so it's len()
             (ikey(b"kiwi", 1), 3),
-            (ikey(b"zebra", 1), 3),
+            (ikey(b"watermelon", 1), 3),
         ] {
             assert_eq!(block.seek_pos(&target).unwrap(), want, "{target:?}");
         }

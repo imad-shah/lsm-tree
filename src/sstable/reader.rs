@@ -453,7 +453,7 @@ mod tests {
         // banana@1 is too new for seq 0
         assert_eq!(reader.get(&ikey(b"banana", 0)).unwrap(), None);
         // past the last index key
-        assert_eq!(reader.get(&ikey(b"zebra", 9)).unwrap(), None);
+        assert_eq!(reader.get(&ikey(b"watermelon", 9)).unwrap(), None);
     }
 
     #[test]
@@ -785,9 +785,12 @@ mod tests {
     fn get_rejects_index_key_missing_from_its_block() {
         let dir = tempdir().unwrap();
         let fp = dir.path().join("sstable.sst");
-        // the index claims the block ends at zebra, but it only holds apple
+        // the index claims the block ends at watermelon, but it only holds apple
         write_raw_table(&fp, &[(ikey(b"apple", 3), val(b"red"))], |handle| {
-            (ikey(b"zebra", 1), Entry::Value(handle.encode().to_vec()))
+            (
+                ikey(b"watermelon", 1),
+                Entry::Value(handle.encode().to_vec()),
+            )
         });
         let reader = SsTableReader::open(&fp).unwrap();
         // the index sends mango to this block, which has nothing >= mango. returning

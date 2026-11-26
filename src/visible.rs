@@ -25,9 +25,9 @@
 //! apple@1 -> purple       older apple, skipped
 //! banana@7 -> tombstone   first version of banana is a tombstone, selected but not propagated
 //! banana@5 -> yellow      older banana, skipped
-//! cherry@6 -> dark        first version of cherry, selected & propagated to caller
+//! cherry@6 -> pink        first version of cherry, selected & propagated to caller
 //!
-//! output: (apple -> red), (cherry -> dark)
+//! output: (apple -> red), (cherry -> pink)
 //! ```
 //!
 //! Note: the input can fail partway through, since an SSTable source reads its blocks
@@ -296,7 +296,7 @@ mod tests {
         for r in [
             rec(b"apple", 1, val(b"green")),
             rec(b"banana", 2, val(b"yellow")),
-            rec(b"durian", 3, val(b"spiky")),
+            rec(b"kiwi", 3, val(b"green")),
         ] {
             builder.add(&r.key, &r.entry).unwrap();
         }
@@ -306,7 +306,7 @@ mod tests {
         let mut active = MemTable::new();
         active.put(b"apple".to_vec(), 4, b"red".to_vec());
         active.remove(b"banana", 5);
-        active.put(b"cherry".to_vec(), 6, b"dark red".to_vec());
+        active.put(b"cherry".to_vec(), 6, b"pink".to_vec());
 
         let snapshot = |read_seq| -> Vec<(Vec<u8>, Vec<u8>)> {
             // a merge source can't borrow, so the memtable's records are copied out
@@ -331,15 +331,15 @@ mod tests {
             vec![
                 kv(b"apple", b"green"),
                 kv(b"banana", b"yellow"),
-                kv(b"durian", b"spiky"),
+                kv(b"kiwi", b"green"),
             ]
         );
         assert_eq!(
             snapshot(6),
             vec![
                 kv(b"apple", b"red"),
-                kv(b"cherry", b"dark red"),
-                kv(b"durian", b"spiky"),
+                kv(b"cherry", b"pink"),
+                kv(b"kiwi", b"green"),
             ]
         );
     }

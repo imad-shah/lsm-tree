@@ -445,16 +445,16 @@ mod tests {
     fn merges_table_sources_with_an_in_memory_source() {
         let dir = tempdir().unwrap();
         let older = table_source(
-            &dir.path().join("1.sst"),
+            &dir.path().join("sstable1.sst"),
             40,
             &[
                 rec(b"apple", 1, val(b"green")),
                 rec(b"banana", 2, val(b"yellow")),
-                rec(b"cherry", 3, val(b"red")),
+                rec(b"cherry", 3, val(b"pink")),
             ],
         );
         let newer = table_source(
-            &dir.path().join("2.sst"),
+            &dir.path().join("sstable2.sst"),
             40,
             &[
                 rec(b"apple", 5, val(b"red")),
@@ -463,7 +463,7 @@ mod tests {
         );
         let mem = vec_source(vec![
             rec(b"banana", 6, val(b"ripe")),
-            rec(b"date", 7, val(b"brown")),
+            rec(b"kiwi", 7, val(b"green")),
         ]);
 
         assert_eq!(
@@ -474,8 +474,8 @@ mod tests {
                 rec(b"banana", 6, val(b"ripe")),
                 rec(b"banana", 4, Entry::Tombstone),
                 rec(b"banana", 2, val(b"yellow")),
-                rec(b"cherry", 3, val(b"red")),
-                rec(b"date", 7, val(b"brown")),
+                rec(b"cherry", 3, val(b"pink")),
+                rec(b"kiwi", 7, val(b"green")),
             ]
         );
     }
@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn corrupt_table_block_becomes_a_merge_error() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("1.sst");
+        let path = dir.path().join("sstable.sst");
         // target 40: block 0 = [apple@3, banana@1], block 1 = [grape@2]
         write_table(
             &path,
@@ -505,7 +505,7 @@ mod tests {
         bytes[metaindex_offset as usize - 1] ^= 0xff;
         std::fs::write(&path, bytes).unwrap();
 
-        let mem = vec_source(vec![rec(b"zebra", 9, val(b"stripes"))]);
+        let mem = vec_source(vec![rec(b"watermelon", 9, val(b"green"))]);
         let mut merge = MergeIterator::new(vec![mem, open_table(&path)]);
 
         // block 0 is intact, so its records come out. reading block 1 fails
@@ -515,7 +515,7 @@ mod tests {
             merge.next(),
             Some(Err(SsTableReaderError::Block(_)))
         ));
-        // zebra never comes out after the failure
+        // watermelon never comes out after the failure
         assert!(merge.next().is_none());
     }
 }
