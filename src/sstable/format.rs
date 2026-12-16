@@ -3,6 +3,26 @@
 //! The builder writes handles and the footer, and the reader reads them. If each side had
 //! its own encode/decode, they could drift. Keeping both directions in this one module
 //! means there's one definition of the bytes
+//!
+//! A [`BlockHandle`] is two little-endian `u64`s:
+//!
+//! ```text
+//! offset: 0        8        16
+//!         ┌────────┬────────┐
+//!         │ offset │ size   │
+//!         │ 8 B    │ 8 B    │
+//!         └────────┴────────┘
+//! ```
+//!
+//! The [`Footer`] is two handles and then [`MAGIC`]:
+//!
+//! ```text
+//! offset: 0                  16                 32      40
+//!         ┌──────────────────┬──────────────────┬───────┐
+//!         │ metaindex handle │ index handle     │ magic │
+//!         │ 16 B             │ 16 B             │ 8 B   │
+//!         └──────────────────┴──────────────────┴───────┘
+//! ```
 
 /// Last 8 bytes of every table, marks the file as an SSTable
 ///
@@ -60,16 +80,9 @@ impl BlockHandle {
 
 /// The last 40 bytes of every table, and the first part of the file a reader reads
 ///
-/// ```text
-/// offset: 0                  16                 32      40
-///         ┌──────────────────┬──────────────────┬───────┐
-///         │ metaindex handle │ index handle     │ magic │
-///         │ 16 B             │ 16 B             │ 8 B   │
-///         └──────────────────┴──────────────────┴───────┘
-/// ```
-///
 /// The footer is always the same size, so a reader knows exactly how many bytes to read
-/// from the end of the file. From there it can find everything else
+/// from the end of the file. From there it can find everything else. The byte layout is
+/// in the [module docs](self)
 ///
 /// [`MAGIC`] at the end checks that the file is an SSTable
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,16 +1,13 @@
 //! Writes sorted records into a new SSTable file, block by block
 //!
-//! A finished table looks like this, with every part written back to back:
+//! The layout of a finished table is in the [`sstable`](super) module docs
 //!
-//! ```text
-//! ┌──────────────┬─────┬──────────────┬─────────────────┬─────────────┬────────┐
-//! │ data block 0 │ ... │ data block n │ metaindex block │ index block │ footer │
-//! └──────────────┴─────┴──────────────┴─────────────────┴─────────────┴────────┘
-//! ```
+//! Records collect in a data block until they reach `block_size_target` bytes. Then the
+//! block is cut and written to the file. Each data block is a [`block`](super::block) of
+//! records in ascending [`InternalKey`] order
 //!
-//! Each data block is a [`block`](super::block) of records in ascending [`InternalKey`]
-//! order. The index block has one record per data block. Its key is the last key in that
-//! data block and its value is the encoded [`BlockHandle`] of that data block
+//! The index block has one record per data block. Its key is the last key in that data
+//! block and its value is the encoded [`BlockHandle`] of that data block
 //!
 //! Since the index keys are each block's last key, a reader can binary search the index
 //! for the first key `>=` the one it wants. That data block is the only one that can
