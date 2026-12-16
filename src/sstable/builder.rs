@@ -144,28 +144,25 @@ impl SsTableBuilder {
     /// - [`SsTableBuilderError::Io`] if a write or the sync fails
     /// - [`SsTableBuilderError::Block`] if a block can't be finished
     pub(crate) fn finish(mut self) -> Result<SsTableMeta, SsTableBuilderError> {
-        // this checks to make sure at least 1 record was added by seeing if smallest was updated
-        // it also gives us smallest key which we'll need later anyway
+        // smallest is set by the first add, so none means no records were added
         let Some(smallest) = self.smallest.take() else {
             return Err(SsTableBuilderError::Empty);
         };
-        // this is to see if theres any leftover records that didnt make the target block size to be finished()
+        // cut whatever didn't reach the block size target
         if !self.data_block.is_empty() {
             self.cut_data_block()?;
         }
 
-        // this sequence looks weird but its because metaindex doesnt store anything right now,
-        // so it basically gets an empty block that just has the 8 bytes for the n + crc
-        // (will be refactored when the bloom filter is implemented)
+        // the metaindex has no records yet, so it's an empty block of just n and the
+        // checksum (8 bytes). the bloom filter goes here later
         let metaindex_block = BlockBuilder::new();
         let metaindex_bytes = metaindex_block
             .finish()
             .map_err(SsTableBuilderError::Block)?;
         let metaindex_handle = self.append(&metaindex_bytes)?;
 
-        // here its different from above, because we were building the index block
-        // the whole time, so we can just mem::take it out, and write it to disk,
-        // then take the handle so we can give it to the footer
+        // the index got a record every time a data block was cut, so it only needs
+        // finishing and writing
         let index_block = std::mem::take(&mut self.index_block);
         let index_bytes = index_block.finish().map_err(SsTableBuilderError::Block)?;
         let index_handle = self.append(&index_bytes)?;
@@ -174,7 +171,7 @@ impl SsTableBuilder {
             .take()
             .expect("smallest is set, so a key was added");
 
-        // creating and writing the 40 byte footer
+        // the footer needs both handles above, so it goes last
         let footer = Footer {
             metaindex: metaindex_handle,
             index: index_handle,
@@ -204,6 +201,12 @@ impl SsTableBuilder {
     }
 
     /// Writes the current data block and adds its last key and handle to the index
+    ///
+    /// # Errors
+    ///
+    /// - [`SsTableBuilderError::Block`] if the block can't be finished or the index
+    ///   record can't be added
+    /// - [`SsTableBuilderError::Io`] if the write fails
     fn cut_data_block(&mut self) -> Result<(), SsTableBuilderError> {
         debug_assert!(!self.data_block.is_empty());
         let data_block = std::mem::take(&mut self.data_block);
@@ -220,6 +223,10 @@ impl SsTableBuilder {
     }
 
     /// Writes `bytes` at the end of the file and returns where they landed
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SsTableBuilderError::Io`] if the write fails
     fn append(&mut self, bytes: &[u8]) -> Result<BlockHandle, SsTableBuilderError> {
         let handle = BlockHandle {
             offset: self.offset,
@@ -234,6 +241,9 @@ impl SsTableBuilder {
 }
 
 /// What [`SsTableBuilder::finish`] reports about the table it wrote
+///
+/// The engine doesn't use it yet. Once the manifest exists, this is what it records for
+/// each table
 #[derive(Debug)]
 pub(crate) struct SsTableMeta {
     /// First key in the table
