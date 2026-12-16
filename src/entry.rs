@@ -4,7 +4,7 @@
 /// values sitting in older memtables and sstables
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) enum Entry {
-    /// The key's value at this version
+    /// The key's value at this version, an empty value is not a delete
     Value(Vec<u8>),
     /// The key was deleted at this version
     Tombstone,

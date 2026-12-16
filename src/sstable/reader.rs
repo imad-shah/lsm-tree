@@ -251,6 +251,9 @@ impl SsTableReader {
 /// dropped when the last clone is. So an iterator never borrows from whoever opened the
 /// table. It keeps working even if the engine drops its own copy, say after compaction
 /// replaces the table
+///
+/// Owning the reader is also what lets it be a merge [`Source`](crate::merge::Source).
+/// A `Source` is a `Box<dyn Iterator>` with no lifetime, so it can't hold a borrow
 pub(crate) struct SsTableIter {
     /// The table being walked, shared with whoever else holds it
     reader: Arc<SsTableReader>,
@@ -268,6 +271,8 @@ pub(crate) struct SsTableIter {
 }
 
 impl SsTableIter {
+    /// Starts before the table's first record. Nothing is read from disk until the
+    /// first call to `next`
     pub(crate) fn new(reader: Arc<SsTableReader>) -> Self {
         Self {
             reader,

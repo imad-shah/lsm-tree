@@ -57,6 +57,8 @@ pub(crate) struct Visible<I> {
 }
 
 impl<I> Visible<I> {
+    /// Filters `iter` for a reader at `read_seq`. `iter` has to be in ascending
+    /// [`InternalKey`](crate::keys::InternalKey) order
     pub(crate) fn new(iter: I, read_seq: SeqNum) -> Self {
         Self {
             iter,
