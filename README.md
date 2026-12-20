@@ -15,25 +15,31 @@ Every write gets a sequence number and is kept as a new version, so reads can se
 └── src/
     ├── lib.rs        # module declarations
     ├── checksum.rs   # crc32c
+    │
     ├── engine.rs     # put/get/remove/scan, flush, compaction with version cleanup
     ├── engine/
     │   └── version_edit.rs  # one change to the set of live tables, encode/decode
+    │
     ├── entry.rs      # a value or a tombstone
     ├── keys.rs       # internal key (user key + sequence number) and its ordering
+    │
     ├── log.rs        # append-only record file that detects a cut-off or damaged end
     ├── log/
-    │   ├── format.rs   # fragment header + payload encoding
-    │   ├── reader.rs   # reads records back, tells a torn tail from corruption
-    │   └── writer.rs   # splits records into fragments across fixed-size blocks
+    │   ├── format.rs        # fragment header + payload encoding
+    │   ├── reader.rs        # reads records back, tells a torn tail from corruption
+    │   └── writer.rs        # splits records into fragments across fixed-size blocks
+    │
     ├── memtable.rs   # in-memory sorted write buffer
     ├── merge.rs      # merges sorted sources into one stream of all versions
     ├── record.rs     # on-disk record format, encode/decode
+    │
     ├── sstable.rs    # writes and reads sorted on-disk tables
     ├── sstable/
-    │   ├── block.rs    # sorted records + offsets + checksum
-    │   ├── builder.rs  # writes records into data blocks, then index and footer
-    │   ├── format.rs   # block handle and footer encoding
-    │   └── reader.rs   # opens a table, point lookups, and block-by-block iteration
+    │   ├── block.rs         # sorted records + offsets + checksum
+    │   ├── builder.rs       # writes records into data blocks, then index and footer
+    │   ├── format.rs        # block handle and footer encoding
+    │   └── reader.rs        # opens a table, point lookups, and block-by-block iteration
+    │
     ├── test_util.rs  # shared test helpers for building keys, entries, records, and logs
     └── visible.rs    # picks the version of each key visible at a sequence number
 ```
