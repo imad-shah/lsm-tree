@@ -1,8 +1,8 @@
 //! Byte layout of one log fragment, reader and writer share it
 //!
 //! A log file is split into blocks of [`BLOCK_SIZE`] bytes, and a fragment can't cross from
-//! one block into the next. 
-//! 
+//! one block into the next.
+//!
 //! A record that fits fully in the current block is written as one
 //! [`RecordType::Full`] fragment. A bigger one is cut into a [`RecordType::First`], some number
 //! of [`RecordType::Middle`]s, and a [`RecordType::Last`]
@@ -52,7 +52,7 @@ pub(crate) const HEADER_SIZE: usize = 7;
 /// Which part of a record a fragment holds
 ///
 /// `#[repr(u8)]` stores each variant as the number it's given, so `record_type as u8` is the
-/// byte that goes on disk. 
+/// byte that goes on disk.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecordType {
@@ -62,7 +62,7 @@ pub(crate) enum RecordType {
     First = 2,
     /// The middle portion of a record, there can be any number of these
     Middle = 3,
-    /// The end of a record 
+    /// The end of a record
     Last = 4,
 }
 

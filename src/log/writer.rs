@@ -181,7 +181,7 @@ mod tests {
     /// Reads the file back one block at a time and joins the fragments into records
     ///
     /// Panics if a fragment crosses a block, the padding isn't zeros, or the types come in an
-    /// unexpected order 
+    /// unexpected order
     fn reassemble(file: &[u8]) -> Vec<Vec<u8>> {
         let mut records = Vec::new();
         let mut open: Option<Vec<u8>> = None;

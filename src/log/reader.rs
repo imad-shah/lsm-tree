@@ -275,7 +275,7 @@ impl LogReader {
     ///
     /// It loads blocks to find out, so the reader's position is gone afterwards, which is ok,
     /// since it's only called right before `next_fragment` returns an error anyway
-    /// 
+    ///
     /// It stops at the first nonzero byte
     ///
     /// # Errors
@@ -782,7 +782,7 @@ mod tests {
 
     #[test]
     fn zeros_in_place_of_a_split_records_last_fragment_are_torn_at_the_record_start() {
-        // the big record's First runs from 12 to the end of block 0, and its 
+        // the big record's First runs from 12 to the end of block 0, and its
         // Last starts at 32768
         let (_dir, mut reader) = damaged_log(&[b"hello", &pattern(40_000)], |bytes| {
             bytes[BLOCK_SIZE..].fill(0)
