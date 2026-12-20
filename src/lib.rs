@@ -2,6 +2,7 @@ mod checksum;
 mod engine;
 mod entry;
 mod keys;
+mod log;
 mod memtable;
 mod merge;
 mod record;
