@@ -68,6 +68,8 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod version_edit;
+
 /// Data block size target for every table the engine writes, see [`SsTableBuilder::new`]
 const BLOCK_SIZE_TARGET: usize = 4096;
 
@@ -311,7 +313,7 @@ impl Engine {
         // if this fails, self.sstables and the old files are left as they were
         let output = self.write_compacted(output_path, oldest_live)?;
         // Option implements IntoIterator, and the Option can hold 1 of 2 values, either
-        // Some, or None. so iterating over it will yield one of these 2 possibilities. if
+        // Some, or None, so iterating over it will yield one of these 2 possibilities. if
         // it's None, the iterator will yield nothing, giving an empty vector, which is
         // collected, and replaces self.sstables with nothing. if it's a Some, then it will
         // take the single entry with collect, as a Vec<SsTableHandle> and put that into

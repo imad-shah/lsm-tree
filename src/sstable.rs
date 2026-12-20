@@ -52,5 +52,5 @@ mod block;
 mod builder;
 mod format;
 mod reader;
-pub(crate) use builder::{SsTableBuilder, SsTableBuilderError};
+pub(crate) use builder::{SsTableBuilder, SsTableBuilderError, SsTableMeta};
 pub(crate) use reader::{SsTableIter, SsTableReader, SsTableReaderError};
