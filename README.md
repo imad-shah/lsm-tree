@@ -16,7 +16,7 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     ├── lib.rs        # module declarations
     ├── checksum.rs   # crc32c
     │
-    ├── engine.rs     # put/get/remove/scan, flush, compaction with version cleanup
+    ├── engine.rs     # opens a data folder, put/get/remove/scan, flush, compaction with version cleanup
     ├── engine/
     │   ├── filenames.rs     # names for tables, manifests, and CURRENT, and parsing them back
     │   ├── manifest.rs      # crash-safe list of live tables, file numbers, and the last seq
