@@ -69,6 +69,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod filenames;
+mod manifest;
 mod version_edit;
 
 /// Data block size target for every table the engine writes, see [`SsTableBuilder::new`]
