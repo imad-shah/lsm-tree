@@ -56,6 +56,7 @@
 use crate::{
     engine::{
         filenames::{self, CURRENT, CURRENT_TEMP, FileKind, manifest_name},
+        sync_dir,
         version_edit::{FileMeta, VersionEdit, VersionEditDecodeError},
     },
     keys::SeqNum,
@@ -341,7 +342,7 @@ impl Manifest {
         // the rename is the switch
         fs::rename(dir.join(CURRENT_TEMP), dir.join(CURRENT))?;
         // sync the folder so the rename itself survives a crash
-        File::open(dir)?.sync_all()?;
+        sync_dir(dir)?;
         Ok(())
     }
 }
