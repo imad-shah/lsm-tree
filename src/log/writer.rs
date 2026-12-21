@@ -162,6 +162,14 @@ impl LogWriter {
 }
 
 #[cfg(test)]
+impl LogWriter {
+    /// Marks the writer as failed, so tests can act like a full disk
+    pub(crate) fn fail(&mut self) {
+        self.failed = true;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::log::format::decode_fragment;
