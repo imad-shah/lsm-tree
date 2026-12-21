@@ -93,11 +93,23 @@ impl From<io::Error> for ManifestError {
 pub(crate) struct Manifest {
     /// The data folder
     dir: PathBuf,
-    /// Writes edits into this run's manifest. Returns `None` after a failed append,
-    /// until the next append starts a new manifest
+    /// Writes edits into this run's manifest. `None` after a failed append, until the next
+    /// append starts a new manifest
     lw: Option<LogWriter>,
     /// What every edit so far adds up to
     state: LiveState,
+    /// File number of the manifest this run writes edits into
+    manifest_number: u64,
+}
+
+/// What [`Manifest::open`] gives back
+pub(crate) struct ManifestOpen {
+    /// The opened manifest
+    pub(crate) manifest: Manifest,
+    /// `Some(offset)` when the old manifest's last edit was cut short by a crash and dropped.
+    /// Its `append` never returned, so no caller was told it was saved. `offset` is where the
+    /// cut edit starts in the old file
+    pub(crate) torn_tail: Option<u64>,
 }
 
 /// What [`Manifest::scan`] found in the data folder
@@ -111,10 +123,12 @@ struct ScanResult {
 impl Manifest {
     /// Attempts to open the manifest in `dir`
     ///
-    /// If the `dir` is missing, it is created, otherwise the earlier `dir`
-    /// gives back all of its metadata, including live tables, file number counter,
-    /// and last sequence. Regardless, this writes into a brand new manifest, and
-    /// makes `CURRENT` point at it.
+    /// If `dir` is missing, it's created. A `dir` from an earlier run gives back all of its
+    /// metadata: live tables, file number counter, and last sequence. Regardless, this writes
+    /// into a brand new manifest and makes `CURRENT` point at it
+    ///
+    /// If a crash cut the old manifest's last edit short, [`ManifestOpen::torn_tail`] says
+    /// where
     ///
     /// # Errors
     ///
@@ -125,7 +139,7 @@ impl Manifest {
     /// - [`ManifestError::Log`] if the old manifest is damaged anywhere other than a cut-off
     ///   last edit
     /// - [`ManifestError::Decode`] if a record reads back fine but isn't a valid edit
-    pub(crate) fn open(dir: &Path) -> Result<(Self, Option<u64>), ManifestError> {
+    pub(crate) fn open(dir: &Path) -> Result<ManifestOpen, ManifestError> {
         // make sure the folder exists
         fs::create_dir_all(dir)?;
         // check which numbers are taken, and if there are tables
@@ -148,16 +162,17 @@ impl Manifest {
         // skip every number already on disk
         state.next_file_number = state.next_file_number.max(scan.highest + 1);
         // switch to a clean manifest for this run
-        let lw = Manifest::start_new_manifest(dir, &mut state)?;
+        let (manifest_number, lw) = Manifest::start_new_manifest(dir, &mut state)?;
         let dir = dir.to_path_buf();
-        Ok((
-            Self {
+        Ok(ManifestOpen {
+            manifest: Manifest {
                 dir,
                 lw: Some(lw),
                 state,
+                manifest_number,
             },
             torn_tail,
-        ))
+        })
     }
 
     /// Applies every edit in the manifest that `current` names to `state`
@@ -236,6 +251,13 @@ impl Manifest {
         self.state.last_seq
     }
 
+    /// File number of the manifest this run writes edits into
+    ///
+    /// When cleaning up, we only delete manifests with a lower number
+    pub(crate) fn manifest_number(&self) -> u64 {
+        self.manifest_number
+    }
+
     /// Saves one flush or compaction for good
     ///
     /// Only fill in the edit's `deleted_files` and `new_files`. `append` sets its
@@ -259,7 +281,9 @@ impl Manifest {
         let lw = match self.lw.as_mut() {
             Some(w) => w,
             None => {
-                let w = Manifest::start_new_manifest(&self.dir, &mut self.state)?;
+                let (manifest_number, w) =
+                    Manifest::start_new_manifest(&self.dir, &mut self.state)?;
+                self.manifest_number = manifest_number;
                 self.lw.insert(w)
             }
         };
@@ -284,12 +308,18 @@ impl Manifest {
     /// Writes a new manifest that starts with a snapshot of `state`, then points `CURRENT`
     /// at it
     ///
+    /// Returns the new manifest's file number and its writer
+    ///
     /// The manifest's own file number comes out of `state`. If a crash hits before `CURRENT`
     /// switches, the next open still reads the old manifest, and `scan` sees the new one's
     /// number so it's never reused
-    fn start_new_manifest(dir: &Path, state: &mut LiveState) -> Result<LogWriter, ManifestError> {
+    fn start_new_manifest(
+        dir: &Path,
+        state: &mut LiveState,
+    ) -> Result<(u64, LogWriter), ManifestError> {
         // take the number first, so the snapshot's counter is already past it
-        let name = manifest_name(state.take_file_number());
+        let number = state.take_file_number();
+        let name = manifest_name(number);
         let mut lw = LogWriter::create(&dir.join(&name))?;
         lw.add_record(&state.snapshot().encode())?;
         lw.sync()?;
@@ -297,7 +327,7 @@ impl Manifest {
         // only switch once the manifest is synced
         Manifest::set_current(dir, &name)?;
 
-        Ok(lw)
+        Ok((number, lw))
     }
 
     /// Points `CURRENT` at the manifest called `name`
@@ -316,7 +346,8 @@ impl Manifest {
     }
 }
 
-/// A current state including all of the edits.
+/// A current state including all of the edits
+///
 /// Tracks live tables, next file number, and last sequence
 struct LiveState {
     /// Live tables, in the order they were added
@@ -347,8 +378,8 @@ impl LiveState {
     /// Takes any counter `edit` carries, removes its deleted files, then adds its new ones at
     /// the end
     ///
-    /// Deletes have to go first, because a table that moves to another level in one edit needs to be removed from
-    /// its old level first
+    /// Deletes have to go first, because a table that moves to another level in one edit needs
+    /// to be removed from its old level first
     fn apply(&mut self, edit: VersionEdit) {
         if let Some(next) = edit.next_file_number {
             self.next_file_number = next;
@@ -372,6 +403,14 @@ impl LiveState {
             new_files: self.files.clone(),
             deleted_files: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+impl Manifest {
+    /// Makes the next append fail, like a full disk would
+    pub(crate) fn break_log(&mut self) {
+        self.lw.as_mut().unwrap().fail();
     }
 }
 
@@ -433,10 +472,10 @@ mod tests {
 
     /// A manifest with table 2 flushed at seq 8, where the next write fails like a full disk would
     fn manifest_with_a_broken_log(dir: &Path) -> Manifest {
-        let (mut manifest, _) = Manifest::open(dir).unwrap();
+        let mut manifest = Manifest::open(dir).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
-        manifest.lw.as_mut().unwrap().fail();
+        manifest.break_log();
         manifest
     }
 
@@ -444,7 +483,10 @@ mod tests {
     fn live_tables_survive_a_flush_a_compaction_and_a_restart() {
         let dir = tempdir().unwrap();
 
-        let (mut manifest, torn_tail) = Manifest::open(dir.path()).unwrap();
+        let ManifestOpen {
+            mut manifest,
+            torn_tail,
+        } = Manifest::open(dir.path()).unwrap();
         assert_eq!(torn_tail, None);
         assert!(manifest.files().is_empty());
         assert_eq!(manifest.last_seq(), 0);
@@ -477,7 +519,10 @@ mod tests {
         drop(manifest);
 
         // opening again replays the edits and gets the same list back
-        let (mut manifest, torn_tail) = Manifest::open(dir.path()).unwrap();
+        let ManifestOpen {
+            mut manifest,
+            torn_tail,
+        } = Manifest::open(dir.path()).unwrap();
         assert_eq!(torn_tail, None);
         assert_eq!(manifest.files(), [table(3)]);
         assert_eq!(manifest.last_seq(), 8);
@@ -490,7 +535,10 @@ mod tests {
     #[test]
     fn open_on_a_fresh_dir_writes_manifest_1_and_points_current_at_it() {
         let dir = tempdir().unwrap();
-        let (manifest, torn_tail) = Manifest::open(dir.path()).unwrap();
+        let ManifestOpen {
+            manifest,
+            torn_tail,
+        } = Manifest::open(dir.path()).unwrap();
 
         assert_eq!(torn_tail, None);
         assert!(manifest.files().is_empty());
@@ -498,6 +546,7 @@ mod tests {
         // CURRENT.tmp was renamed, so it's gone
         assert_eq!(names_in(dir.path()), ["CURRENT", "MANIFEST-000001"]);
         assert_eq!(read_current(dir.path()), "MANIFEST-000001\n");
+        assert_eq!(manifest.manifest_number(), 1);
     }
 
     #[test]
@@ -536,18 +585,22 @@ mod tests {
         let dir = tempdir().unwrap();
         drop(Manifest::open(dir.path()).unwrap());
 
-        let (mut manifest, torn_tail) = Manifest::open(dir.path()).unwrap();
+        let ManifestOpen {
+            mut manifest,
+            torn_tail,
+        } = Manifest::open(dir.path()).unwrap();
         assert_eq!(torn_tail, None);
         assert!(manifest.files().is_empty());
         assert_eq!(manifest.last_seq(), 0);
         assert_eq!(read_current(dir.path()), "MANIFEST-000002\n");
+        assert_eq!(manifest.manifest_number(), 2);
         assert_eq!(manifest.take_file_number(), 3);
     }
 
     #[test]
     fn reopen_writes_a_snapshot_into_the_new_manifest_and_leaves_the_old_one() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
         drop(manifest);
@@ -571,14 +624,14 @@ mod tests {
     fn appends_after_a_reopen_go_into_the_new_manifest() {
         let dir = tempdir().unwrap();
         drop(Manifest::open(dir.path()).unwrap());
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 5).unwrap();
         drop(manifest);
 
         assert_eq!(edits_on_disk(dir.path(), "MANIFEST-000001").len(), 1);
         assert_eq!(edits_on_disk(dir.path(), "MANIFEST-000002").len(), 2);
-        let (manifest, _) = Manifest::open(dir.path()).unwrap();
+        let manifest = Manifest::open(dir.path()).unwrap().manifest;
         assert_eq!(manifest.files(), [table(3)]);
         assert_eq!(manifest.last_seq(), 5);
     }
@@ -586,7 +639,7 @@ mod tests {
     #[test]
     fn a_torn_last_edit_is_dropped_and_its_offset_reported() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
         let flushed = manifest.take_file_number();
@@ -603,7 +656,10 @@ mod tests {
             .set_len(len - 3)
             .unwrap();
 
-        let (mut manifest, torn_tail) = Manifest::open(dir.path()).unwrap();
+        let ManifestOpen {
+            mut manifest,
+            torn_tail,
+        } = Manifest::open(dir.path()).unwrap();
         // 25 byte snapshot record + 93 byte record for table 2, so table 3's starts at 118
         assert_eq!(torn_tail, Some(118));
         assert_eq!(manifest.files(), [table(2)]);
@@ -618,7 +674,7 @@ mod tests {
         drop(Manifest::open(dir.path()).unwrap());
         fs::write(dir.path().join("000009.sst"), b"").unwrap();
 
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         assert!(manifest.files().is_empty());
         assert_eq!(read_current(dir.path()), "MANIFEST-000010\n");
         assert_eq!(manifest.take_file_number(), 11);
@@ -628,7 +684,7 @@ mod tests {
     #[test]
     fn a_manifest_current_never_named_is_ignored_but_uses_up_its_number() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
         drop(manifest);
@@ -636,7 +692,7 @@ mod tests {
         let mut log = LogWriter::create(&dir.path().join("MANIFEST-000003")).unwrap();
         log.add_record(&add(vec![table(7)]).encode()).unwrap();
 
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         assert_eq!(manifest.files(), [table(2)]);
         assert_eq!(read_current(dir.path()), "MANIFEST-000004\n");
         assert_eq!(manifest.take_file_number(), 5);
@@ -649,7 +705,7 @@ mod tests {
         // a crash while CURRENT.tmp was being written
         fs::write(dir.path().join("CURRENT.tmp"), b"MANIFEST-00").unwrap();
 
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         assert_eq!(
             names_in(dir.path()),
             ["CURRENT", "MANIFEST-000001", "MANIFEST-000002"]
@@ -668,7 +724,7 @@ mod tests {
         drop(Manifest::open(dir.path()).unwrap());
         fs::write(dir.path().join(OsStr::from_bytes(b"00000\xFF.sst")), b"").unwrap();
 
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         assert_eq!(manifest.take_file_number(), 3);
     }
 
@@ -679,14 +735,14 @@ mod tests {
         fs::write(dir.path().join("notes.txt"), b"hello").unwrap();
         fs::write(dir.path().join("99.sst"), b"").unwrap();
 
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         assert_eq!(manifest.take_file_number(), 3);
     }
 
     #[test]
     fn a_damaged_edit_fails_open_and_changes_nothing() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
         drop(manifest);
@@ -712,7 +768,7 @@ mod tests {
     #[test]
     fn a_damaged_last_edit_fails_open_instead_of_being_dropped() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
         drop(manifest);
@@ -770,7 +826,10 @@ mod tests {
         // what a crash during the very first open leaves behind
         LogWriter::create(&dir.path().join("MANIFEST-000001")).unwrap();
 
-        let (mut manifest, torn_tail) = Manifest::open(dir.path()).unwrap();
+        let ManifestOpen {
+            mut manifest,
+            torn_tail,
+        } = Manifest::open(dir.path()).unwrap();
         assert_eq!(torn_tail, None);
         assert!(manifest.files().is_empty());
         assert_eq!(read_current(dir.path()), "MANIFEST-000002\n");
@@ -802,7 +861,7 @@ mod tests {
     #[test]
     fn a_failed_switch_at_open_leaves_current_on_the_old_manifest() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
         drop(manifest);
@@ -817,7 +876,7 @@ mod tests {
 
         // once it can switch, open works and skips the manifest the failed open left behind
         fs::remove_dir(dir.path().join("CURRENT.tmp")).unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         assert_eq!(manifest.files(), [table(2)]);
         assert_eq!(read_current(dir.path()), "MANIFEST-000004\n");
         assert_eq!(manifest.take_file_number(), 5);
@@ -870,7 +929,7 @@ mod tests {
     #[test]
     fn file_numbers_start_at_2_and_never_repeat() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         assert_eq!(manifest.take_file_number(), 2);
         assert_eq!(manifest.take_file_number(), 3);
         assert_eq!(manifest.take_file_number(), 4);
@@ -879,7 +938,7 @@ mod tests {
     #[test]
     fn append_updates_the_files_and_last_seq() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
 
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
@@ -895,7 +954,7 @@ mod tests {
     #[test]
     fn append_writes_one_record_with_the_numbers_filled_in() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
 
@@ -914,7 +973,7 @@ mod tests {
     #[test]
     fn append_replaces_any_numbers_the_caller_put_in_the_edit() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let wrong = VersionEdit {
             next_file_number: Some(99),
             last_seq: Some(99),
@@ -931,7 +990,7 @@ mod tests {
     #[test]
     fn replaying_the_file_rebuilds_the_same_state() {
         let dir = tempdir().unwrap();
-        let (mut manifest, _) = Manifest::open(dir.path()).unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
         let flushed = manifest.take_file_number();
         manifest.append(add(vec![table(flushed)]), 8).unwrap();
         let compacted = manifest.take_file_number();
@@ -969,6 +1028,7 @@ mod tests {
         // and neither did the disk
         assert_eq!(edits_on_disk(dir.path(), "MANIFEST-000001").len(), 2);
         assert_eq!(read_current(dir.path()), "MANIFEST-000001\n");
+        assert_eq!(manifest.manifest_number(), 1);
     }
 
     #[test]
@@ -990,6 +1050,7 @@ mod tests {
             ["CURRENT", "MANIFEST-000001", "MANIFEST-000005"]
         );
         assert_eq!(read_current(dir.path()), "MANIFEST-000005\n");
+        assert_eq!(manifest.manifest_number(), 5);
 
         // the snapshot comes from memory, so table 3 and seq 12 are nowhere in it
         let snapshot = VersionEdit {
@@ -1043,6 +1104,8 @@ mod tests {
         assert_eq!(manifest.files(), [table(2)]);
         assert_eq!(manifest.last_seq(), 8);
         assert_eq!(read_current(dir.path()), "MANIFEST-000001\n");
+        // MANIFEST-000005 exists, but edits still go to 1 until a switch works
+        assert_eq!(manifest.manifest_number(), 1);
 
         // 3 and 4 went to the failed flushes and 5 to the stray manifest, so this table gets 6
         fs::remove_dir(dir.path().join("CURRENT.tmp")).unwrap();
@@ -1051,6 +1114,7 @@ mod tests {
         manifest.append(add(vec![table(flushed)]), 14).unwrap();
         assert_eq!(manifest.files(), [table(2), table(6)]);
         assert_eq!(read_current(dir.path()), "MANIFEST-000007\n");
+        assert_eq!(manifest.manifest_number(), 7);
         assert_eq!(
             names_in(dir.path()),
             [
@@ -1072,7 +1136,10 @@ mod tests {
         manifest.append(add(vec![table(flushed)]), 13).unwrap();
         drop(manifest);
 
-        let (manifest, torn_tail) = Manifest::open(dir.path()).unwrap();
+        let ManifestOpen {
+            manifest,
+            torn_tail,
+        } = Manifest::open(dir.path()).unwrap();
         assert_eq!(torn_tail, None);
         assert_eq!(manifest.files(), [table(2), table(4)]);
         assert_eq!(manifest.last_seq(), 13);
