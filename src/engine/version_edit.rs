@@ -45,6 +45,7 @@
 //! 86      end
 //! ```
 
+use crate::codec;
 use crate::keys::{InternalKey, SeqNum};
 use crate::sstable::SsTableMeta;
 
@@ -56,10 +57,20 @@ const TAG_NEW_FILE: u8 = 4;
 /// Errors from [`VersionEdit::decode`]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum VersionEditDecodeError {
-    /// The bytes ended partway through a field
-    Truncated,
+    /// The bytes ended partway through a field. `needed` is the field's size and `remaining`
+    /// is what was left
+    Truncated { needed: usize, remaining: usize },
     /// A tag byte that isn't 1-4. Carries the byte it got
     UnknownTag(u8),
+}
+
+impl From<codec::Truncated> for VersionEditDecodeError {
+    fn from(value: codec::Truncated) -> Self {
+        Self::Truncated {
+            needed: value.needed,
+            remaining: value.remaining,
+        }
+    }
 }
 
 /// Facts about one table, kept in the manifest so the engine knows where a table sits and
@@ -134,13 +145,13 @@ impl FileMeta {
     /// Returns [`VersionEditDecodeError::Truncated`] if `input` ends partway through a field
     pub(crate) fn decode_from(input: &mut &[u8]) -> Result<Self, VersionEditDecodeError> {
         Ok(Self {
-            file_number: read_u64(input)?,
-            level: read_u8(input)?,
-            file_size: read_u64(input)?,
+            file_number: codec::read_u64(input)?,
+            level: codec::read_u8(input)?,
+            file_size: codec::read_u64(input)?,
             smallest: read_key(input)?,
             largest: read_key(input)?,
-            min_seq: read_u64(input)?,
-            max_seq: read_u64(input)?,
+            min_seq: codec::read_u64(input)?,
+            max_seq: codec::read_u64(input)?,
         })
     }
 }
@@ -217,14 +228,14 @@ impl VersionEdit {
         let mut input = bytes;
         let mut ve = VersionEdit::default();
         while !input.is_empty() {
-            let tag = read_u8(&mut input)?;
+            let tag = codec::read_u8(&mut input)?;
             // a number field that shows up twice overwrites the first, so the last one wins
             match tag {
-                TAG_NEXT_FILE_NUMBER => ve.next_file_number = Some(read_u64(&mut input)?),
-                TAG_LAST_SEQ => ve.last_seq = Some(read_u64(&mut input)?),
+                TAG_NEXT_FILE_NUMBER => ve.next_file_number = Some(codec::read_u64(&mut input)?),
+                TAG_LAST_SEQ => ve.last_seq = Some(codec::read_u64(&mut input)?),
                 TAG_DELETED_FILE => ve.deleted_files.push(DeletedFile {
-                    level: read_u8(&mut input)?,
-                    file_number: read_u64(&mut input)?,
+                    level: codec::read_u8(&mut input)?,
+                    file_number: codec::read_u64(&mut input)?,
                 }),
                 TAG_NEW_FILE => ve.new_files.push(FileMeta::decode_from(&mut input)?),
                 _ => return Err(VersionEditDecodeError::UnknownTag(tag)),
@@ -234,57 +245,18 @@ impl VersionEdit {
     }
 }
 
-/// Takes the next `N` bytes off the front of `input`
-///
-/// `N` is a const generic, a number that's part of the type and known at compile time. The
-/// caller picks it with the return type, like `[u8; 8]`, so one helper covers every fixed
-/// size field
-fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], VersionEditDecodeError> {
-    let Some((first, rest)) = input.split_first_chunk::<N>() else {
-        return Err(VersionEditDecodeError::Truncated);
-    };
-    *input = rest;
-    Ok(*first)
-}
-
-/// Takes one byte off the front of `input`
-fn read_u8(input: &mut &[u8]) -> Result<u8, VersionEditDecodeError> {
-    let [byte] = take(input)?;
-    Ok(byte)
-}
-
-/// Takes a `u32` off the front of `input`
-fn read_u32(input: &mut &[u8]) -> Result<u32, VersionEditDecodeError> {
-    Ok(u32::from_le_bytes(take(input)?))
-}
-
-/// Takes a `u64` off the front of `input`
-fn read_u64(input: &mut &[u8]) -> Result<u64, VersionEditDecodeError> {
-    Ok(u64::from_le_bytes(take(input)?))
-}
-
 /// Appends a key as a `u32` user key length, the user key bytes, then a `u64` seq
 fn write_key(ikey: &InternalKey, buf: &mut Vec<u8>) {
-    let key_len = u32::try_from(ikey.user_key.len())
+    codec::write_len_prefixed(buf, &ikey.user_key)
         .expect("key came from a table, so its length fits in u32");
-    buf.extend_from_slice(&key_len.to_le_bytes());
-    buf.extend_from_slice(&ikey.user_key);
     buf.extend_from_slice(&ikey.seq.to_le_bytes());
 }
 
 /// Takes a key written by [`write_key`] off the front of `input`
 fn read_key(input: &mut &[u8]) -> Result<InternalKey, VersionEditDecodeError> {
-    let key_len = read_u32(input)?;
-    // a corrupt length can point past the end, and split_at_checked gives None
-    // instead of panicking
-    let Some((key_bytes, rest)) = input.split_at_checked(key_len as usize) else {
-        return Err(VersionEditDecodeError::Truncated);
-    };
-    *input = rest;
-    let user_key = key_bytes.to_vec();
-    let seq = read_u64(input)?;
-    let ikey = InternalKey { user_key, seq };
-    Ok(ikey)
+    let user_key = codec::read_len_prefixed(input)?.to_vec();
+    let seq = codec::read_u64(input)?;
+    Ok(InternalKey { user_key, seq })
 }
 
 #[cfg(test)]
@@ -544,10 +516,9 @@ mod tests {
             if boundaries.contains(&cut) {
                 assert!(result.is_ok(), "cut at {cut} should decode, got {result:?}");
             } else {
-                assert_eq!(
-                    result,
-                    Err(VersionEditDecodeError::Truncated),
-                    "cut at {cut}"
+                assert!(
+                    matches!(result, Err(VersionEditDecodeError::Truncated { .. })),
+                    "cut at {cut}, got {result:?}"
                 );
             }
         }
@@ -565,7 +536,10 @@ mod tests {
 
         assert_eq!(
             VersionEdit::decode(&bytes),
-            Err(VersionEditDecodeError::Truncated)
+            Err(VersionEditDecodeError::Truncated {
+                needed: u32::MAX as usize,
+                remaining: 5
+            })
         );
     }
 
