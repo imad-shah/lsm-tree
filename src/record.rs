@@ -24,19 +24,13 @@
 //! ```
 //!
 //! `seq` is a `u64` and both lengths are `u32`s, all stored little-endian
-use crate::entry::Entry;
+use crate::entry::{Entry, KIND_TOMBSTONE, KIND_VALUE};
 use crate::keys::InternalKey;
 use std::num::TryFromIntError;
 
 /// Size of the record header
 /// 1 byte kind + 8 bytes seq + 4 byte key_len + 4 byte value_len
 const HEADER_SIZE: usize = 17;
-
-/// Kind byte for a record holding a live value
-const KIND_VALUE: u8 = 0x00;
-
-/// Kind byte for a tombstone record
-const KIND_TOMBSTONE: u8 = 0x01;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DecodeError {
