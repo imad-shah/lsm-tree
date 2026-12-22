@@ -11,3 +11,4 @@ mod sstable;
 #[cfg(test)]
 mod test_util;
 mod visible;
+mod write_batch;
