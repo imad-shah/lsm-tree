@@ -241,9 +241,6 @@ impl SsTableBuilder {
 }
 
 /// What [`SsTableBuilder::finish`] reports about the table it wrote
-///
-/// The engine doesn't use it yet. Once the manifest exists, this is what it records for
-/// each table
 #[derive(Debug)]
 pub(crate) struct SsTableMeta {
     /// First key in the table

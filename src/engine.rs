@@ -216,7 +216,7 @@ impl Engine {
             seq: manifest.last_seq(),
             manifest,
         };
-        let cleanup_failures = eng.remove_obsolete_files();
+        let cleanup_failures = eng.remove_leftover_files();
         let outcome = OpenOutcome {
             torn_manifest_tail: torn_tail,
             cleanup_failures,
@@ -258,7 +258,7 @@ impl Engine {
     ///
     /// A leftover is a table that isn't live, a manifest older than the current one, or
     /// `CURRENT.tmp`. A failure to list the folder is listed under the folder's own path
-    fn remove_obsolete_files(&self) -> Vec<(PathBuf, io::Error)> {
+    fn remove_leftover_files(&self) -> Vec<(PathBuf, io::Error)> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) => return vec![(self.dir.clone(), e)],
