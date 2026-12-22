@@ -85,6 +85,7 @@ use crate::sstable::{
 use crate::visible::Visible;
 use filenames::{FileKind, table_name};
 use manifest::{Manifest, ManifestError, ManifestOpen};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::mem;
@@ -264,7 +265,11 @@ impl Engine {
             Err(e) => return vec![(self.dir.clone(), e)],
         };
         let mut failures = Vec::new();
-        let mut obsolete = Vec::new();
+        let mut leftover = Vec::new();
+        // get all of the live sstable file numbers once before the loop
+        // so we can check for membership more efficiently
+        let live_file_numbers: HashSet<_> =
+            self.sstables.iter().map(|h| h.meta.file_number).collect();
         for entry in entries {
             let name = match entry {
                 Ok(entry) => entry.file_name(),
@@ -276,17 +281,17 @@ impl Engine {
             let Some(kind) = name.to_str().and_then(filenames::parse) else {
                 continue;
             };
-            let is_obsolete = match kind {
-                FileKind::SsTable(n) => !self.sstables.iter().any(|h| h.meta.file_number == n),
+            let is_leftover = match kind {
+                FileKind::SsTable(n) => !live_file_numbers.contains(&n),
                 FileKind::Manifest(n) => n < self.manifest.manifest_number(),
                 FileKind::CurrentTemp => true,
                 FileKind::Current => false,
             };
-            if is_obsolete {
-                obsolete.push(self.dir.join(&name));
+            if is_leftover {
+                leftover.push(self.dir.join(&name));
             }
         }
-        failures.extend(delete_all(obsolete));
+        failures.extend(delete_all(leftover));
         failures
     }
 
