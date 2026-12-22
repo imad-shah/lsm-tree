@@ -1,4 +1,5 @@
 mod checksum;
+mod codec;
 mod engine;
 mod entry;
 mod keys;
