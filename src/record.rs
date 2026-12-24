@@ -23,9 +23,10 @@
 //!          └─────┴─────────────────────────┴─────────────┴─────────────┴─────────────────┘
 //! ```
 //!
-//! `seq` is a `u64` and both lengths are `u32`s, all stored little-endian
+//! `seq` is a `u64` and both lengths are `u32`s
+use crate::codec::{self, Truncated};
 use crate::entry::{Entry, KIND_TOMBSTONE, KIND_VALUE};
-use crate::keys::InternalKey;
+use crate::keys::{InternalKey, SeqNum};
 use std::num::TryFromIntError;
 
 /// Size of the record header
@@ -51,6 +52,29 @@ pub(crate) enum DecodeError {
 pub(crate) struct Record {
     pub(crate) key: InternalKey,
     pub(crate) entry: Entry,
+}
+
+/// The fixed-size fields at the start of every record
+#[derive(Debug, PartialEq, Eq)]
+struct Header {
+    kind: u8,
+    seq: SeqNum,
+    key_len: u32,
+    value_len: u32,
+}
+
+impl Header {
+    /// Takes a header off the front of `input`
+    ///
+    /// The reads run in the order they're written here, so it has to match the format
+    fn read(input: &mut &[u8]) -> Result<Self, Truncated> {
+        Ok(Self {
+            kind: codec::read_u8(input)?,
+            seq: codec::read_u64(input)?,
+            key_len: codec::read_u32(input)?,
+            value_len: codec::read_u32(input)?,
+        })
+    }
 }
 
 /// Encodes `key` and `entry` into one record
@@ -82,26 +106,6 @@ pub(crate) fn encode(key: &InternalKey, entry: &Entry) -> Result<Vec<u8>, TryFro
     Ok(res)
 }
 
-fn decode_header(input: &[u8]) -> Result<Option<(u8, u64, u32, u32)>, DecodeError> {
-    if input.is_empty() {
-        Ok(None)
-    } else if input.len() < HEADER_SIZE {
-        Err(DecodeError::TruncatedHeader)
-    } else {
-        // 1 byte
-        let kind = input[0];
-        // 8 bytes
-        let seq = u64::from_le_bytes([
-            input[1], input[2], input[3], input[4], input[5], input[6], input[7], input[8],
-        ]);
-        // 4 bytes
-        let key_len = u32::from_le_bytes([input[9], input[10], input[11], input[12]]);
-        // 4 bytes
-        let value_len = u32::from_le_bytes([input[13], input[14], input[15], input[16]]);
-        Ok(Some((kind, seq, key_len, value_len)))
-    }
-}
-
 /// Decodes one record from the start of `input`
 ///
 /// Returns:
@@ -116,7 +120,13 @@ fn decode_header(input: &[u8]) -> Result<Option<(u8, u64, u32, u32)>, DecodeErro
 ///
 /// Bytes after the first record are ignored
 pub(crate) fn decode(input: &[u8]) -> Result<Option<(Record, usize)>, DecodeError> {
-    let Some((kind, seq, key_len, value_len)) = decode_header(input)? else {
+    let Some(Header {
+        kind,
+        seq,
+        key_len,
+        value_len,
+    }) = decode_header(input)?
+    else {
         return Ok(None);
     };
     let is_tombstone = match kind {
@@ -156,19 +166,13 @@ pub(crate) fn decode(input: &[u8]) -> Result<Option<(Record, usize)>, DecodeErro
     Ok(Some((record, value_end)))
 }
 
-/// Decodes back-to-back records until `input` is exhausted
-///
-/// # Errors
-///
-/// Returns the first [`DecodeError`] hit. Leftover bytes at the end that don't make
-/// up a full record count as an error too
-pub(crate) fn decode_all(mut input: &[u8]) -> Result<Vec<Record>, DecodeError> {
-    let mut records = Vec::new();
-    while let Some((record, consumed)) = decode(input)? {
-        records.push(record);
-        input = &input[consumed..];
+fn decode_header(mut input: &[u8]) -> Result<Option<Header>, DecodeError> {
+    if input.is_empty() {
+        return Ok(None);
     }
-    Ok(records)
+    Header::read(&mut input)
+        .map(Some)
+        .map_err(|_| DecodeError::TruncatedHeader)
 }
 
 #[cfg(test)]
@@ -271,7 +275,15 @@ mod tests {
     #[test]
     fn decode_header_zero_header_returns_zeros() {
         let input = [0x00; HEADER_SIZE];
-        assert_eq!(decode_header(&input), Ok(Some((0, 0, 0, 0))));
+        assert_eq!(
+            decode_header(&input),
+            Ok(Some(Header {
+                kind: 0,
+                seq: 0,
+                key_len: 0,
+                value_len: 0
+            }))
+        );
     }
 
     #[test]
@@ -295,7 +307,15 @@ mod tests {
             0x03, 0x00, 0x00, 0x00, // value_len = 3
             0x61, 0x70, 0x70, 0x6c, 0x65, 0x72, 0x65, 0x64,
         ];
-        assert_eq!(decode_header(input), Ok(Some((0, 1, 5, 3))));
+        assert_eq!(
+            decode_header(input),
+            Ok(Some(Header {
+                kind: 0,
+                seq: 1,
+                key_len: 5,
+                value_len: 3
+            }))
+        );
     }
 
     #[test]
@@ -306,7 +326,15 @@ mod tests {
             0x00, 0x01, 0x00, 0x00, // key_len = 256
             0x00, 0x00, 0x00, 0x00, // value_len = 0
         ];
-        assert_eq!(decode_header(input), Ok(Some((0, 256, 256, 0))));
+        assert_eq!(
+            decode_header(input),
+            Ok(Some(Header {
+                kind: 0,
+                seq: 256,
+                key_len: 256,
+                value_len: 0
+            }))
+        );
     }
 
     #[test]
@@ -317,7 +345,15 @@ mod tests {
             0x05, 0x00, 0x00, 0x00, // key_len = 5
             0x00, 0x00, 0x00, 0x00, // value_len = 0
         ];
-        assert_eq!(decode_header(input), Ok(Some((1, 2, 5, 0))));
+        assert_eq!(
+            decode_header(input),
+            Ok(Some(Header {
+                kind: 1,
+                seq: 2,
+                key_len: 5,
+                value_len: 0
+            }))
+        );
     }
 
     #[test]
@@ -326,7 +362,15 @@ mod tests {
             0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00,
         ];
-        assert_eq!(decode_header(input), Ok(Some((0x7f, 0, 0, 0))));
+        assert_eq!(
+            decode_header(input),
+            Ok(Some(Header {
+                kind: 0x7f,
+                seq: 0,
+                key_len: 0,
+                value_len: 0
+            }))
+        );
     }
 
     #[test]
@@ -451,8 +495,12 @@ mod tests {
         assert_eq!(encoded, expected_encoding);
 
         let decoded_header = decode_header(&encoded);
-        let expected_header: Result<Option<(u8, u64, u32, u32)>, DecodeError> =
-            Ok(Some((0, 12, 5, 6)));
+        let expected_header: Result<Option<Header>, DecodeError> = Ok(Some(Header {
+            kind: 0,
+            seq: 12,
+            key_len: 5,
+            value_len: 6,
+        }));
         assert_eq!(decoded_header, expected_header);
 
         let decoded = decode(&encoded);
@@ -613,41 +661,5 @@ mod tests {
             0x61, 0x70, // 2 bytes of key
         ];
         assert_eq!(decode(input), Err(DecodeError::TruncatedPayload));
-    }
-
-    #[test]
-    fn decode_all_empty_input_returns_no_records() {
-        assert_eq!(decode_all(&[]), Ok(vec![]));
-    }
-
-    #[test]
-    fn decode_all_reads_every_record() {
-        let mut input = encode(&ikey(b"apple", 1), &val(b"red")).unwrap();
-        input.extend(encode(&ikey(b"banana", 2), &Entry::Tombstone).unwrap());
-        input.extend(encode(&ikey(b"cherry", 3), &val(b"")).unwrap());
-        assert_eq!(
-            decode_all(&input),
-            Ok(vec![
-                Record {
-                    key: ikey(b"apple", 1),
-                    entry: val(b"red"),
-                },
-                Record {
-                    key: ikey(b"banana", 2),
-                    entry: Entry::Tombstone,
-                },
-                Record {
-                    key: ikey(b"cherry", 3),
-                    entry: val(b""),
-                },
-            ])
-        );
-    }
-
-    #[test]
-    fn decode_all_rejects_trailing_partial_record() {
-        let mut input = encode(&ikey(b"apple", 1), &val(b"red")).unwrap();
-        input.extend_from_slice(&[0x00, 0x01]);
-        assert_eq!(decode_all(&input), Err(DecodeError::TruncatedHeader));
     }
 }
