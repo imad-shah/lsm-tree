@@ -1,3 +1,4 @@
+#![expect(dead_code, reason = "no public api yet")]
 mod checksum;
 mod codec;
 mod engine;
