@@ -96,6 +96,7 @@ use version_edit::{DeletedFile, FileMeta, VersionEdit};
 mod filenames;
 mod manifest;
 mod version_edit;
+mod wal;
 
 /// Data block size target for every table the engine writes, see [`SsTableBuilder::new`]
 const BLOCK_SIZE_TARGET: usize = 4096;
