@@ -17,11 +17,12 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     ├── checksum.rs    # crc32c
     ├── codec.rs       # reads numbers and length-prefixed bytes off a slice, writes length-prefixed bytes
     │
-    ├── engine.rs      # opens a data folder, put/get/remove/scan, flush, compaction with version cleanup
+    ├── engine.rs      # opens a data folder, replays WALs, put/get/remove/write/scan, flush, compaction
     ├── engine/
-    │   ├── filenames.rs     # names for tables, manifests, and CURRENT, and parsing them back
-    │   ├── manifest.rs      # crash-safe list of live tables, file numbers, and the last seq
-    │   └── version_edit.rs  # one change to the set of live tables, encode/decode
+    │   ├── filenames.rs     # names for tables, WALs, manifests, and CURRENT, and parsing them back
+    │   ├── manifest.rs      # crash-safe list of live tables, file numbers, last seq, first WAL to replay
+    │   ├── version_edit.rs  # one change to the set of live tables, encode/decode
+    │   └── wal.rs           # write-ahead log that syncs every batch before the memtable sees it
     │
     ├── entry.rs       # a value or a tombstone
     ├── keys.rs        # internal key (user key + sequence number) and its ordering
