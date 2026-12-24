@@ -2,34 +2,48 @@
 //! and the [`Manifest`], which says which SSTables are live, and the sequence counter.
 //! Every read and write runs through it
 //!
-//! Every write takes the next sequence number (the first write gets `1`) and goes into
-//! the memtable as a new version. Nothing is overwritten in place, so a reader at an
-//! older sequence number still sees the versions that existed back then (MVCC)
+//! Every write is a [`WriteBatch`]. Its ops take the next sequence numbers in order (the
+//! first write ever gets `1`), and each goes into the memtable as a new version. A reader at
+//! an older sequence number still sees the versions that existed back then (MVCC)
+//!
+//! Before a batch touches the memtable, [`Wal::append`] writes it to the write-ahead log
+//! (WAL) and syncs it. Now, if the memtable is lost in a crash/restart, its batches are still
+//! in the WAL. The first WAL is made on the first write, and its number goes into the manifest as
+//! `log_number`. Recovery replays every WAL with a number at or above `log_number`
 //!
 //! [`Engine::flush`] writes the memtable out as a new SSTable, syncs it and the data folder,
-//! and opens it again. Then it saves the change with [`Manifest::append`]. That append is the
-//! commit point. Only after it does the table join the list and the memtable start over.
-//! Tables are kept oldest first, and every table only holds seqs higher than the ones before
-//! it
+//! and opens it again. Then it moves new writes to a fresh WAL, and saves the table and the
+//! new `log_number` with [`Manifest::append`] as one edit. That append is the commit point.
+//! Once it's done, the table can join the list and the memtable can be cleared. The older WALs
+//! are deleted last, since the table now holds everything they had. Tables are kept oldest
+//! first, and every table only holds seqs higher than the ones before it
 //!
-//! Anything that fails before the commit point leaves the engine as is. The table it was
-//! writing becomes a leftover, and a retry takes a fresh file number, so it never runs into
-//! that file
+//! Anything that fails before the commit point leaves the tables and the memtable as they
+//! were. The table it was writing to becomes a leftover, which the next open deletes. A retry
+//! takes a fresh file number, so it never runs into that file. If the WAL was already switched, `log_number` would still
+//! point at the old one, so recovery replays both.
 //!
 //! [`Engine::open`] works the same whether the folder is new, or left over from a clean exit
 //! or a crash. It opens every table the manifest lists, picks the seq counter up where the
-//! manifest left it, and deletes the leftovers. Example: a crash hit after table 3 was
-//! written but before its edit was saved. The next open finds:
+//! manifest left it, replays the WALs into the memtable, and deletes the leftovers.
+//!
+//! Example: a flush wrote table 5 and switched to WAL 6,
+//! then a crash hit before its edit was saved. The manifest still says `log_number` 4.
+//! The next open finds:
 //!
 //! ```text
-//! data folder         what open does
-//! 000002.sst          live, opened
-//! 000003.sst          no edit names it, deleted
-//! CURRENT             names the manifest open just started
-//! MANIFEST-000001     the old manifest, deleted once its edits are replayed
-//! MANIFEST-000004     the new manifest, kept
-//! notes.txt           not the engine's, left alone
+//! data folder              what open does
+//! 000003.sst               live, opened
+//! 000004.wal               >= log_number, replayed
+//! 000005.sst               no edit names it, deleted
+//! 000006.wal               above log_number, replayed
+//! CURRENT                  names the manifest open just started
+//! MANIFEST-000001          the old manifest, deleted once its edits are replayed
+//! MANIFEST-000007          the new manifest, kept
+//! any_other_file.txt       not the engine's, ignored
 //! ```
+//!
+//! The writes that went into table 5 come back from WAL 4, so nothing is lost
 //!
 //! Reads come in two shapes:
 //!
@@ -76,6 +90,7 @@
 
 use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
+use crate::log::reader::{LogReader, LogReaderError};
 use crate::memtable::MemTable;
 use crate::merge::{MergeIterator, Source};
 use crate::record::Record;
@@ -83,7 +98,8 @@ use crate::sstable::{
     SsTableBuilder, SsTableBuilderError, SsTableIter, SsTableReader, SsTableReaderError,
 };
 use crate::visible::Visible;
-use filenames::{FileKind, table_name};
+use crate::write_batch::{WriteBatch, WriteBatchDecodeError};
+use filenames::{FileKind, table_name, wal_name};
 use manifest::{Manifest, ManifestError, ManifestOpen};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -92,6 +108,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use version_edit::{DeletedFile, FileMeta, VersionEdit};
+use wal::{Wal, WalError};
 
 mod filenames;
 mod manifest;
@@ -113,6 +130,8 @@ pub(crate) struct Engine {
     dir: PathBuf,
     /// Saves which tables are live, and hands out file numbers
     manifest: Manifest,
+    /// Write-Ahead Log. `None` until the first write after an open
+    wal: Option<Wal>,
 }
 
 /// One table the engine reads from
@@ -140,6 +159,10 @@ pub(crate) enum EngineError {
     Manifest(ManifestError),
     /// A live table's size couldn't be checked, or the data folder couldn't be synced
     Io(io::Error),
+    /// A WAL couldn't be created, written, or synced
+    Wal(WalError),
+    /// The batch would push the sequence number past the maximum
+    SequenceOverflow,
     /// A table the manifest lists isn't in the data folder
     MissingTable {
         /// Which table
@@ -155,6 +178,32 @@ pub(crate) enum EngineError {
         /// Size of the file on disk
         got: u64,
     },
+    /// The WAL at the manifest's `log_number` isn't in the data folder
+    MissingWal {
+        /// Which WAL
+        file_number: u64,
+    },
+    /// A WAL being replayed couldn't be read, or is damaged somewhere other than its last
+    /// record
+    WalRead {
+        /// Which WAL
+        file_number: u64,
+        /// What the log reader found
+        source: LogReaderError,
+    },
+    /// A WAL record passed its checksum but isn't a valid batch
+    WalDecode {
+        /// Which WAL
+        file_number: u64,
+        /// Why the batch didn't decode
+        source: WriteBatchDecodeError,
+    },
+}
+
+impl From<WalError> for EngineError {
+    fn from(value: WalError) -> Self {
+        Self::Wal(value)
+    }
 }
 
 impl From<ManifestError> for EngineError {
@@ -197,9 +246,19 @@ pub(crate) struct OpenOutcome {
 ///
 /// Failing to delete an old file doesn't undo the compaction, since the engine already
 /// reads from the new table. So those failures are reported here instead of as an error
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct CompactionOutcome {
     /// Old files that couldn't be deleted, each with the error from deleting it
+    cleanup_failures: Vec<(PathBuf, io::Error)>,
+}
+
+/// What [`Engine::flush`] reports once the new table is in place
+///
+/// The table is already committed if the caller gets this outcome. A cleanup failure is safe
+/// to retry on the next open
+#[derive(Debug, Default)]
+pub(crate) struct FlushOutcome {
+    /// Old WALs that couldn't be deleted, each with the error from deleting it
     cleanup_failures: Vec<(PathBuf, io::Error)>,
 }
 
@@ -210,20 +269,28 @@ impl Engine {
     /// manifest saved. The seq counter picks up at the manifest's last seq, so a new write
     /// lands above everything on disk
     ///
-    /// Then the leftovers are deleted: tables the manifest doesn't list, and every manifest
-    /// older than the new one. Files the engine didn't name are left alone. Cleanup never
-    /// stops the open. A file that can't be deleted, or a folder that can't be listed, ends
-    /// up in [`OpenOutcome::cleanup_failures`] instead
+    /// Next, every WAL from the manifest's `log_number` up is replayed into the memtable,
+    /// oldest first, with [`Engine::replay_wal`]. The seq counter moves up past every replayed
+    /// batch. With no `log_number` nothing was ever written, so there's nothing to replay
+    ///
+    /// Then the leftovers are deleted: tables the manifest doesn't list, WALs below
+    /// `log_number`, and every manifest older than the new one. Files the engine didn't name
+    /// are left alone. Cleanup never stops the open. A file that can't be deleted, or a folder
+    /// that can't be listed, ends up in [`OpenOutcome::cleanup_failures`] instead
     ///
     /// # Errors
     ///
     /// - [`EngineError::Manifest`] if the manifest can't be opened, see [`Manifest::open`]
     /// - [`EngineError::MissingTable`] if a live table isn't in the folder
     /// - [`EngineError::WrongTableSize`] if a live table isn't the size the manifest saved
-    /// - [`EngineError::Io`] if a live table's size can't be checked
+    /// - [`EngineError::Io`] if a live table's size can't be checked, or the WALs can't be
+    ///   listed
     /// - [`EngineError::Read`] if a live table can't be opened
+    /// - [`EngineError::MissingWal`] if the WAL at `log_number` isn't in the folder
+    /// - [`EngineError::WalRead`] or [`EngineError::WalDecode`] if a WAL can't be read or is
+    ///   damaged
     ///
-    /// When a table fails to open, nothing gets deleted
+    /// When a table or a WAL fails to open, nothing gets deleted
     pub(crate) fn open(dir: &Path) -> Result<(Self, OpenOutcome), EngineError> {
         let mut sstables = Vec::new();
         let ManifestOpen {
@@ -235,19 +302,91 @@ impl Engine {
             sstables.push(handle);
         }
         let path = dir.to_path_buf();
-        let eng = Engine {
+        let mut eng = Engine {
             dir: path,
             memtable: MemTable::new(),
             sstables,
             seq: manifest.last_seq(),
             manifest,
+            wal: None,
         };
-        let cleanup_failures = eng.remove_leftover_files();
+        if let Some(log_number) = eng.manifest.log_number() {
+            let wal_numbers = eng.find_wals()?;
+            let idx =
+                wal_numbers
+                    .binary_search(&log_number)
+                    .map_err(|_| EngineError::MissingWal {
+                        file_number: log_number,
+                    })?;
+            for &wal in &wal_numbers[idx..] {
+                eng.replay_wal(wal)?;
+            }
+        }
+
+        let cleanup_failures = eng.cleanup_old_files();
         let outcome = OpenOutcome {
             torn_manifest_tail: torn_tail,
             cleanup_failures,
         };
         Ok((eng, outcome))
+    }
+
+    /// The file numbers of every WAL in the data folder, smallest first
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`io::Error`] if the folder can't be listed
+    fn find_wals(&self) -> io::Result<Vec<u64>> {
+        let mut file_numbers = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let Some(kind) = entry?.file_name().to_str().and_then(filenames::parse) else {
+                continue;
+            };
+            if let FileKind::Wal(n) = kind {
+                file_numbers.push(n);
+            }
+        }
+        file_numbers.sort_unstable();
+        Ok(file_numbers)
+    }
+
+    /// Applies every batch from a specific WAL to the memtable, and moves the seq counter
+    /// up to the last seq it saw
+    ///
+    /// A torn tail ends the replay quietly. It's a batch a crash cut off, and its write never
+    /// returned `Ok`, so dropping it loses nothing
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::WalRead`] if the file can't be opened, or a record before the end is
+    ///   damaged
+    /// - [`EngineError::WalDecode`] if a record isn't a valid batch
+    fn replay_wal(&mut self, file_number: u64) -> Result<(), EngineError> {
+        let wal_file = self.dir.join(wal_name(file_number));
+        let reader = LogReader::open(&wal_file).map_err(|e| EngineError::WalRead {
+            file_number,
+            source: LogReaderError::Io(e),
+        })?;
+        for record in reader {
+            let bytes = match record {
+                Ok(bytes) => bytes,
+                Err(LogReaderError::TornTail { .. }) => break,
+                Err(source) => {
+                    return Err(EngineError::WalRead {
+                        file_number,
+                        source,
+                    });
+                }
+            };
+            let (batch, start) =
+                WriteBatch::decode(&bytes).map_err(|source| EngineError::WalDecode {
+                    file_number,
+                    source,
+                })?;
+            let last = self.apply_batch(batch, start);
+            self.seq = self.seq.max(last);
+        }
+        Ok(())
     }
 
     /// Opens the table `meta` describes, once its size on disk matches `meta`
@@ -282,9 +421,10 @@ impl Engine {
 
     /// Deletes every leftover in the data folder, and lists what went wrong
     ///
-    /// A leftover is a table that isn't live, a manifest older than the current one, or
-    /// `CURRENT.tmp`. A failure to list the folder is listed under the folder's own path
-    fn remove_leftover_files(&self) -> Vec<(PathBuf, io::Error)> {
+    /// A leftover is a table that isn't live, a manifest older than the current one, a WAL
+    /// below the manifest's log number, or `CURRENT.tmp`. A failure to list the folder is
+    /// listed under the folder's own path
+    fn cleanup_old_files(&self) -> Vec<(PathBuf, io::Error)> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) => return vec![(self.dir.clone(), e)],
@@ -326,19 +466,118 @@ impl Engine {
         self.dir.join(table_name(file_number))
     }
 
+    /// Writes every op in `batch` as one unit, at the next sequence numbers in order
+    ///
+    /// The batch goes to the WAL first, and only reaches the memtable once that's synced.
+    /// So `Ok` means the whole batch survives a crash, and an error means none of it is
+    /// visible. An empty batch does nothing
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::SequenceOverflow`] if the batch doesn't fit below the maximum seq
+    /// - [`EngineError::Wal`] if the WAL can't be created, written, or synced
+    /// - [`EngineError::Manifest`] if this is the first WAL and its number can't be saved
+    pub(crate) fn write(&mut self, batch: WriteBatch) -> Result<(), EngineError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        // ensure we have enough space in seq
+        // to store this upcoming batch
+        let end = self
+            .seq
+            .checked_add(batch.len() as u64)
+            .ok_or(EngineError::SequenceOverflow)?;
+        let start = self.seq + 1;
+
+        // sync this batch to the wal
+        let wal = self.active_wal()?;
+        wal.append(&batch, start)?;
+
+        // give each memtable entry a unique sequence number
+        // assuming there are multiple records in the batch
+        self.apply_batch(batch, start);
+        self.seq = end;
+        Ok(())
+    }
+
+    /// Puts every op in `batch` into the memtable, numbered from `start`,
+    /// returns the last seq it used
+    fn apply_batch(&mut self, batch: WriteBatch, start: SeqNum) -> SeqNum {
+        debug_assert!(start > 0);
+        let mut last = start;
+        for (i, (key, entry)) in batch.into_entries().into_iter().enumerate() {
+            let seq = start + i as u64;
+            match entry {
+                Entry::Value(bytes) => self.memtable.put(key, seq, bytes),
+                Entry::Tombstone => self.memtable.remove(&key, seq),
+            }
+            last = seq;
+        }
+        last
+    }
+
+    /// The WAL that new batches go into
+    ///
+    /// The first WAL ever made has its number saved in the manifest before the engine keeps it.
+    /// If that save fails, `self.wal` stays empty and the next write tries again
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::Wal`] if a new WAL can't be created
+    /// - [`EngineError::Manifest`] if the first WAL's number can't be saved
+    fn active_wal(&mut self) -> Result<&mut Wal, EngineError> {
+        if self.wal.is_none() {
+            let wal = self.create_wal()?;
+
+            // recovery replays every wal >= the manifest's log_number,
+            // but if there isn't one yet, this wal becomes the first
+            if self.manifest.log_number().is_none() {
+                // saves an edit with the new log number to the manifest
+                let edit = VersionEdit {
+                    log_number: Some(wal.number()),
+                    ..VersionEdit::default()
+                };
+                self.manifest.append(edit, self.seq)?;
+            }
+            self.wal = Some(wal);
+        }
+        Ok(self.wal.as_mut().expect("already set above"))
+    }
+
+    /// Takes a fresh file number and creates a WAL with it
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::Wal`] if the WAL can't be created
+    fn create_wal(&mut self) -> Result<Wal, EngineError> {
+        let number = self.manifest.take_file_number();
+        Ok(Wal::create(&self.dir, number)?)
+    }
+
     /// Writes `value` for `key` as a new version at the next sequence number
-    pub(crate) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        self.seq += 1;
-        self.memtable.put(key, self.seq, value);
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Engine::write`]
+    pub(crate) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), EngineError> {
+        let mut batch = WriteBatch::new();
+        batch.put(key, value);
+        self.write(batch)
     }
 
     /// Deletes `key` by writing a tombstone at the next sequence number
     ///
     /// The tombstone goes in even if `key` was never written, since it's cheaper than
     /// checking every table
-    pub(crate) fn remove(&mut self, key: &[u8]) {
-        self.seq += 1;
-        self.memtable.remove(key, self.seq);
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Engine::write`]
+    pub(crate) fn remove(&mut self, key: &[u8]) -> Result<(), EngineError> {
+        let mut batch = WriteBatch::new();
+        batch.remove(key.to_vec());
+        self.write(batch)
     }
 
     /// Looks up the newest value of `key`
@@ -446,12 +685,18 @@ impl Engine {
     /// memtable
     ///
     /// [`Engine::finish_table`] finishes the file and opens it again. Then
-    /// [`Manifest::append`] saves the edit, and only after that is the table added as the
-    /// newest one and the memtable replaced. An empty memtable writes no file and leaves the
-    /// engine as it was
+    /// [`Engine::rotate_for_flush`] moves new writes to a fresh WAL, and [`Manifest::append`]
+    /// saves the table and the new WAL's number as one edit. Only after that is the table
+    /// added as the newest one and the memtable replaced. An empty memtable writes no file,
+    /// takes no number, and leaves the engine as it was
     ///
     /// On any error the memtable is kept and the table isn't added. The file it was writing
-    /// stays in the folder until the next open deletes it
+    /// stays in the folder until the next open deletes it. If the WAL was already switched,
+    /// later writes go to the new one, and the manifest still points at the old one, so
+    /// recovery replays both
+    ///
+    /// The older WALs are deleted last, with [`Engine::cleanup_old_wals`]. Any that fail are
+    /// listed in the returned [`FlushOutcome`]
     ///
     /// # Errors
     ///
@@ -459,10 +704,11 @@ impl Engine {
     ///   file is already where the new table goes
     /// - [`EngineError::Io`] if the data folder can't be synced
     /// - [`EngineError::Read`] if the written file can't be opened again
+    /// - [`EngineError::Wal`] if the new WAL can't be created
     /// - [`EngineError::Manifest`] if the edit can't be saved
-    pub(crate) fn flush(&mut self) -> Result<(), EngineError> {
+    pub(crate) fn flush(&mut self) -> Result<FlushOutcome, EngineError> {
         if self.memtable.is_empty() {
-            return Ok(());
+            return Ok(FlushOutcome::default());
         }
         let file_number = self.manifest.take_file_number();
         let path = self.table_path(file_number);
@@ -471,14 +717,49 @@ impl Engine {
             builder.add(key, entry)?;
         }
         let handle = self.finish_table(builder, file_number)?;
+        let new_log_number = self.rotate_for_flush()?;
         let edit = VersionEdit {
             new_files: vec![handle.meta.clone()],
+            log_number: Some(new_log_number),
             ..Default::default()
         };
         self.manifest.append(edit, self.seq)?;
         self.sstables.push(handle);
         self.memtable = MemTable::new();
-        Ok(())
+        let cleanup_failures = self.cleanup_old_wals(new_log_number);
+        Ok(FlushOutcome { cleanup_failures })
+    }
+
+    /// Moves new writes to a fresh WAL and returns its number, which becomes the flush's
+    /// `log_number`
+    ///
+    /// After a reopen there's no active WAL yet, so a new one is made instead. On an error
+    /// the active WAL stays as it was
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::Wal`] if the new WAL can't be created
+    fn rotate_for_flush(&mut self) -> Result<u64, EngineError> {
+        match self.wal.as_mut() {
+            Some(wal) => wal.rotate(self.manifest.take_file_number())?,
+            None => self.wal = Some(self.create_wal()?),
+        }
+        Ok(self.wal.as_ref().expect("already set above").number())
+    }
+
+    /// Deletes every WAL below `log_number`, and lists the ones that couldn't be deleted
+    ///
+    /// A failure to list the folder is listed under the folder's own path
+    fn cleanup_old_wals(&self, log_number: u64) -> Vec<(PathBuf, io::Error)> {
+        let numbers = match self.find_wals() {
+            Ok(numbers) => numbers,
+            Err(e) => return vec![(self.dir.clone(), e)],
+        };
+        let cutoff = numbers.partition_point(|&n| n < log_number);
+        let paths = numbers[..cutoff]
+            .iter()
+            .map(|&n| self.dir.join(wal_name(n)));
+        delete_all(paths)
     }
 
     /// Finishes the sstable that `builder` is writing as table `number`, then opens it for
@@ -529,9 +810,7 @@ impl Engine {
         oldest_live: SeqNum,
     ) -> Result<CompactionOutcome, EngineError> {
         if self.sstables.is_empty() {
-            return Ok(CompactionOutcome {
-                cleanup_failures: Vec::new(),
-            });
+            return Ok(CompactionOutcome::default());
         }
         let file_number = self.manifest.take_file_number();
         // if this fails, self.sstables and the old files are left as they were
@@ -606,6 +885,14 @@ impl Engine {
     }
 }
 
+#[cfg(test)]
+impl Engine {
+    /// Makes the next WAL append fail, like a full disk would
+    fn break_wal(&mut self) {
+        self.wal.as_mut().unwrap().break_log();
+    }
+}
+
 /// Deletes every file in `paths`, and lists the ones that couldn't be deleted with the error
 /// from each
 fn delete_all(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, io::Error)> {
@@ -669,6 +956,7 @@ impl GarbageCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log::writer::LogWriter;
     use crate::test_util::{rec, val};
     use std::io::ErrorKind;
     use tempfile::{TempDir, tempdir};
@@ -683,10 +971,9 @@ mod tests {
         format!("key{i:04}").into_bytes()
     }
 
-    /// An engine on a new temp folder. Keep the [`TempDir`] alive, dropping it deletes the
-    /// folder
-    ///
-    /// The manifest takes file number 1, so the first table is `000002.sst`
+    /// An engine on a new temp folder.
+    /// The manifest takes file number 1 and the first write's WAL takes 2, so the first
+    /// table is `000003.sst`. Each flush then takes a table number and a new WAL number
     fn open_engine() -> (TempDir, Engine) {
         let dir = tempdir().unwrap();
         let (eng, _) = Engine::open(dir.path()).unwrap();
@@ -701,6 +988,46 @@ mod tests {
     /// Where table `file_number` lives in `dir`
     fn table(dir: &TempDir, file_number: u64) -> PathBuf {
         dir.path().join(table_name(file_number))
+    }
+
+    /// Where WAL `file_number` lives in `dir`
+    fn wal_path(dir: &TempDir, file_number: u64) -> PathBuf {
+        dir.path().join(wal_name(file_number))
+    }
+
+    /// Every record in WAL `file_number`, as raw bytes
+    fn wal_records(dir: &TempDir, file_number: u64) -> Vec<Vec<u8>> {
+        LogReader::open(&wal_path(dir, file_number))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The file numbers of every WAL in `dir`, smallest first
+    fn wal_numbers(dir: &TempDir) -> Vec<u64> {
+        let mut numbers: Vec<_> = names_in(dir)
+            .iter()
+            .filter_map(|name| match filenames::parse(name) {
+                Some(FileKind::Wal(n)) => Some(n),
+                _ => None,
+            })
+            .collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    /// Where the manifest `CURRENT` names lives in `dir`
+    fn current_manifest(dir: &TempDir) -> PathBuf {
+        let name = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
+        dir.path().join(name.trim_end())
+    }
+
+    /// Every edit in the manifest `CURRENT` names
+    fn manifest_edits(dir: &TempDir) -> Vec<VersionEdit> {
+        LogReader::open(&current_manifest(dir))
+            .unwrap()
+            .map(|record| VersionEdit::decode(&record.unwrap()).unwrap())
+            .collect()
     }
 
     /// The file numbers of the engine's tables, oldest first
@@ -764,8 +1091,8 @@ mod tests {
     fn get_at_reads_older_version_get_reads_newest() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
-        eng.put(b"apple".to_vec(), b"green".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.put(b"apple".to_vec(), b"green".to_vec()).unwrap();
 
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"green".to_vec()));
         assert_eq!(eng.get_at(b"apple", 1).unwrap(), Some(b"red".to_vec()));
@@ -775,17 +1102,17 @@ mod tests {
     fn get_follows_put_flush_remove_put_sequence() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
         eng.flush().unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
 
-        eng.remove(b"apple");
+        eng.remove(b"apple").unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), None);
         eng.flush().unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), None);
 
-        eng.put(b"apple".to_vec(), b"green".to_vec());
+        eng.put(b"apple".to_vec(), b"green".to_vec()).unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"green".to_vec()));
     }
 
@@ -794,7 +1121,7 @@ mod tests {
         let (_dir, mut eng) = open_engine();
         assert_eq!(eng.get(b"ghost").unwrap(), None);
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
         assert_eq!(eng.get(b"ghost").unwrap(), None);
     }
@@ -803,15 +1130,15 @@ mod tests {
     fn missing_key_across_several_tables_returns_none() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
-        eng.put(b"cherry".to_vec(), b"pink".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.put(b"cherry".to_vec(), b"pink".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
-        eng.remove(b"mango");
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        eng.remove(b"mango").unwrap();
         eng.flush().unwrap();
 
-        eng.put(b"lemon".to_vec(), b"yellow".to_vec());
+        eng.put(b"lemon".to_vec(), b"yellow".to_vec()).unwrap();
 
         for key in [b"".as_slice(), b"aa", b"blueberry", b"kiwi", b"zzz"] {
             assert_eq!(eng.get(key).unwrap(), None, "key {key:?} should be absent");
@@ -822,14 +1149,14 @@ mod tests {
     fn newest_sstable_wins_across_value_tombstone_value() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.remove(b"apple");
+        eng.remove(b"apple").unwrap();
         eng.flush().unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), None);
 
-        eng.put(b"apple".to_vec(), b"green".to_vec());
+        eng.put(b"apple".to_vec(), b"green".to_vec()).unwrap();
         eng.flush().unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"green".to_vec()));
     }
@@ -838,12 +1165,12 @@ mod tests {
     fn tombstone_does_not_affect_other_keys() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.remove(b"apple");
-        eng.put(b"cherry".to_vec(), b"pink".to_vec());
+        eng.remove(b"apple").unwrap();
+        eng.put(b"cherry".to_vec(), b"pink".to_vec()).unwrap();
         eng.flush().unwrap();
 
         assert_eq!(eng.get(b"apple").unwrap(), None);
@@ -855,16 +1182,16 @@ mod tests {
     fn untouched_key_in_oldest_table_is_found() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.remove(b"apple");
-        eng.put(b"cherry".to_vec(), b"pink".to_vec());
+        eng.remove(b"apple").unwrap();
+        eng.put(b"cherry".to_vec(), b"pink".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.put(b"apple".to_vec(), b"green".to_vec());
-        eng.put(b"kiwi".to_vec(), b"green".to_vec());
+        eng.put(b"apple".to_vec(), b"green".to_vec()).unwrap();
+        eng.put(b"kiwi".to_vec(), b"green".to_vec()).unwrap();
         eng.flush().unwrap();
 
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
@@ -876,7 +1203,7 @@ mod tests {
     fn empty_value_is_not_a_delete() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), vec![]);
+        eng.put(b"apple".to_vec(), vec![]).unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), Some(vec![]));
         eng.flush().unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), Some(vec![]));
@@ -886,18 +1213,18 @@ mod tests {
     fn empty_and_arbitrary_byte_values_keep_newest_write() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.put(b"apple".to_vec(), vec![]);
+        eng.put(b"apple".to_vec(), vec![]).unwrap();
         eng.flush().unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), Some(vec![]));
 
-        eng.put(b"apple".to_vec(), vec![0x00, 0xff, 0x80]);
+        eng.put(b"apple".to_vec(), vec![0x00, 0xff, 0x80]).unwrap();
         eng.flush().unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), Some(vec![0x00, 0xff, 0x80]));
 
-        eng.put(b"apple".to_vec(), vec![]);
+        eng.put(b"apple".to_vec(), vec![]).unwrap();
         assert_eq!(eng.get(b"apple").unwrap(), Some(vec![]));
     }
 
@@ -905,11 +1232,11 @@ mod tests {
     fn get_reports_a_corrupt_table_as_an_error() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
-        corrupt_last_data_block(&table(&dir, 2));
+        corrupt_last_data_block(&table(&dir, 3));
 
         assert!(matches!(
             eng.get(b"apple"),
@@ -929,19 +1256,19 @@ mod tests {
     fn scan_merges_memtable_and_sstables_skipping_tombstones() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
-        eng.put(b"pear".to_vec(), b"green".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        eng.put(b"pear".to_vec(), b"green".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.remove(b"apple");
-        eng.put(b"cherry".to_vec(), b"pink".to_vec());
+        eng.remove(b"apple").unwrap();
+        eng.put(b"cherry".to_vec(), b"pink".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.put(b"banana".to_vec(), b"blue".to_vec());
+        eng.put(b"banana".to_vec(), b"blue".to_vec()).unwrap();
         // memtable { banana@6 -> blue }
-        // table 3  { apple@4 -> tombstone, cherry@5 -> pink }
-        // table 2  { apple@1 -> red, banana@2 -> yellow, pear@3 -> green }
+        // table 5  { apple@4 -> tombstone, cherry@5 -> pink }
+        // table 3  { apple@1 -> red, banana@2 -> yellow, pear@3 -> green }
         let res: Vec<_> = eng.scan().collect::<Result<_, _>>().unwrap();
         assert_eq!(
             res,
@@ -964,10 +1291,10 @@ mod tests {
     fn scan_reports_a_corrupt_table_once_then_stops() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
-        corrupt_last_data_block(&table(&dir, 2));
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        corrupt_last_data_block(&table(&dir, 3));
 
         let mut scan = eng.scan();
         assert!(matches!(
@@ -983,16 +1310,16 @@ mod tests {
     fn snapshot_reads_with_get_at_and_scan_at() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec()); // seq 1
-        eng.put(b"banana".to_vec(), b"yellow".to_vec()); // seq 2
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap(); // seq 1
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap(); // seq 2
         eng.flush().unwrap();
 
-        eng.remove(b"apple"); // seq 3
-        eng.put(b"cherry".to_vec(), b"pink".to_vec()); // seq 4
+        eng.remove(b"apple").unwrap(); // seq 3
+        eng.put(b"cherry".to_vec(), b"pink".to_vec()).unwrap(); // seq 4
         eng.flush().unwrap();
 
-        eng.put(b"apple".to_vec(), b"green".to_vec()); // seq 5
-        eng.put(b"banana".to_vec(), b"brown".to_vec()); // seq 6
+        eng.put(b"apple".to_vec(), b"green".to_vec()).unwrap(); // seq 5
+        eng.put(b"banana".to_vec(), b"brown".to_vec()).unwrap(); // seq 6
 
         assert_eq!(eng.get_at(b"apple", 0).unwrap(), None);
         assert_eq!(eng.get_at(b"apple", 1).unwrap(), Some(b"red".to_vec()));
@@ -1021,15 +1348,22 @@ mod tests {
     fn flushes_get_increasing_file_numbers_in_the_data_folder() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        assert_eq!(table_numbers(&eng), [2, 3]);
+        // wal 2, table 3, wal 4, table 5, wal 6. only the active wal is left
+        assert_eq!(table_numbers(&eng), [3, 5]);
         assert_eq!(
             names_in(&dir),
-            ["000002.sst", "000003.sst", "CURRENT", "MANIFEST-000001"]
+            [
+                "000003.sst",
+                "000005.sst",
+                "000006.wal",
+                "CURRENT",
+                "MANIFEST-000001"
+            ]
         );
         // what the manifest holds for each table matches the file on disk
         for handle in &eng.sstables {
@@ -1050,13 +1384,16 @@ mod tests {
         assert!(eng.sstables.is_empty());
         assert_eq!(names_in(&dir), ["CURRENT", "MANIFEST-000001"]);
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
 
         // the memtable was emptied by the flush above
         eng.flush().unwrap();
-        assert_eq!(table_numbers(&eng), [2]);
-        assert_eq!(names_in(&dir), ["000002.sst", "CURRENT", "MANIFEST-000001"]);
+        assert_eq!(table_numbers(&eng), [3]);
+        assert_eq!(
+            names_in(&dir),
+            ["000003.sst", "000004.wal", "CURRENT", "MANIFEST-000001"]
+        );
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
     }
 
@@ -1064,13 +1401,13 @@ mod tests {
     fn failed_flush_keeps_memtable_and_the_retry_takes_a_fresh_number() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.remove(b"apple");
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
-        // the next flush takes number 3, and something is already there
-        fs::write(table(&dir, 3), b"taken").unwrap();
+        eng.remove(b"apple").unwrap();
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        // the next flush takes number 5, and something is already there
+        fs::write(table(&dir, 5), b"taken").unwrap();
         let err = eng.flush().unwrap_err();
         assert!(
             matches!(&err, EngineError::Build(SsTableBuilderError::Io(e))
@@ -1078,15 +1415,15 @@ mod tests {
             "got {err:?}"
         );
 
-        assert_eq!(table_numbers(&eng), [2]);
+        assert_eq!(table_numbers(&eng), [3]);
         assert_eq!(eng.manifest.files().len(), 1);
         assert_eq!(eng.get(b"apple").unwrap(), None);
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
-        assert_eq!(fs::read(table(&dir, 3)).unwrap(), b"taken");
+        assert_eq!(fs::read(table(&dir, 5)).unwrap(), b"taken");
 
-        // the retry doesn't collide, since 3 is used up
+        // the retry doesn't collide, since 5 is used up
         eng.flush().unwrap();
-        assert_eq!(table_numbers(&eng), [2, 4]);
+        assert_eq!(table_numbers(&eng), [3, 6]);
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
     }
 
@@ -1094,16 +1431,16 @@ mod tests {
     fn compact_all_single_table_keeps_all_live_entries() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
         let outcome = eng.compact_all(2).unwrap();
 
         assert!(outcome.cleanup_failures.is_empty());
-        assert_eq!(table_numbers(&eng), [3]);
-        assert!(!table(&dir, 2).exists());
+        assert_eq!(table_numbers(&eng), [5]);
+        assert!(!table(&dir, 3).exists());
         assert_eq!(
-            read_table(&table(&dir, 3)),
+            read_table(&table(&dir, 5)),
             vec![
                 rec(b"apple", 1, val(b"red")),
                 rec(b"banana", 2, val(b"yellow")),
@@ -1117,28 +1454,28 @@ mod tests {
 
         // apple@3 -> red, apple@7 -> green, and apple@9 -> tombstone, each in its own table.
         // the foo writes are only there to move the seq forward
-        eng.put(b"foo".to_vec(), b"bar".to_vec());
-        eng.put(b"foo".to_vec(), b"bar".to_vec());
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"foo".to_vec(), b"bar".to_vec()).unwrap();
+        eng.put(b"foo".to_vec(), b"bar".to_vec()).unwrap();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.put(b"foo".to_vec(), b"bar".to_vec());
-        eng.put(b"foo".to_vec(), b"bar".to_vec());
-        eng.put(b"foo".to_vec(), b"bar".to_vec());
-        eng.put(b"apple".to_vec(), b"green".to_vec());
+        eng.put(b"foo".to_vec(), b"bar".to_vec()).unwrap();
+        eng.put(b"foo".to_vec(), b"bar".to_vec()).unwrap();
+        eng.put(b"foo".to_vec(), b"bar".to_vec()).unwrap();
+        eng.put(b"apple".to_vec(), b"green".to_vec()).unwrap();
         eng.flush().unwrap();
 
-        eng.put(b"foo".to_vec(), b"bar".to_vec());
-        eng.remove(b"apple");
+        eng.put(b"foo".to_vec(), b"bar".to_vec()).unwrap();
+        eng.remove(b"apple").unwrap();
         eng.flush().unwrap();
 
-        // tables 2, 3 and 4, so the compacted one is 5
+        // tables 3, 5 and 7 with wals in between, so the compacted one is 9
         let outcome = eng.compact_all(8).unwrap();
 
         assert!(outcome.cleanup_failures.is_empty());
-        assert_eq!(table_numbers(&eng), [5]);
+        assert_eq!(table_numbers(&eng), [9]);
         assert_eq!(
-            read_table(&table(&dir, 5)),
+            read_table(&table(&dir, 9)),
             vec![
                 rec(b"apple", 9, Entry::Tombstone),
                 rec(b"apple", 7, val(b"green")),
@@ -1153,27 +1490,27 @@ mod tests {
     fn compact_all_drops_obsolete_versions_and_tombstones() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec()); // seq 1
-        eng.put(b"banana".to_vec(), b"yellow".to_vec()); // seq 2
-        eng.put(b"pear".to_vec(), b"green".to_vec()); // seq 3
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap(); // seq 1
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap(); // seq 2
+        eng.put(b"pear".to_vec(), b"green".to_vec()).unwrap(); // seq 3
         eng.flush().unwrap();
 
-        eng.remove(b"apple"); // seq 4
-        eng.put(b"cherry".to_vec(), b"pink".to_vec()); // seq 5
+        eng.remove(b"apple").unwrap(); // seq 4
+        eng.put(b"cherry".to_vec(), b"pink".to_vec()).unwrap(); // seq 5
         eng.flush().unwrap();
 
-        eng.put(b"banana".to_vec(), b"blue".to_vec()); // seq 6, stays in the memtable
+        eng.put(b"banana".to_vec(), b"blue".to_vec()).unwrap(); // seq 6, stays in the memtable
 
         // every table record is at or below 5. apple's newest one is a tombstone, so apple
         // is dropped completely
         let outcome = eng.compact_all(5).unwrap();
         assert!(outcome.cleanup_failures.is_empty());
-        assert_eq!(table_numbers(&eng), [4]);
-        assert!(!table(&dir, 2).exists());
+        assert_eq!(table_numbers(&eng), [7]);
         assert!(!table(&dir, 3).exists());
+        assert!(!table(&dir, 5).exists());
 
         assert_eq!(
-            read_table(&table(&dir, 4)),
+            read_table(&table(&dir, 7)),
             vec![
                 rec(b"banana", 2, val(b"yellow")),
                 rec(b"cherry", 5, val(b"pink")),
@@ -1190,11 +1527,11 @@ mod tests {
     fn compact_all_preserves_versions_above_oldest_live_for_active_snapshots() {
         let (_dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"v1".to_vec()); // seq 1
+        eng.put(b"apple".to_vec(), b"v1".to_vec()).unwrap(); // seq 1
         eng.flush().unwrap();
 
-        eng.put(b"apple".to_vec(), b"v2".to_vec()); // seq 2
-        eng.remove(b"apple"); // seq 3
+        eng.put(b"apple".to_vec(), b"v2".to_vec()).unwrap(); // seq 2
+        eng.remove(b"apple").unwrap(); // seq 3
         eng.flush().unwrap();
 
         let outcome = eng.compact_all(1).unwrap();
@@ -1219,16 +1556,17 @@ mod tests {
     fn compact_all_that_drops_everything_leaves_no_tables() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
-        eng.remove(b"apple");
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.remove(b"apple").unwrap();
         eng.flush().unwrap();
 
         let outcome = eng.compact_all(2).unwrap();
         assert!(outcome.cleanup_failures.is_empty());
         assert!(eng.sstables.is_empty());
         assert!(eng.manifest.files().is_empty());
-        // table 2 is gone, and number 3 was taken but no file was written for it
-        assert_eq!(names_in(&dir), ["CURRENT", "MANIFEST-000001"]);
+        // table 3 is gone, and number 5 was taken but no file was written for it.
+        // wal 4 is the active wal
+        assert_eq!(names_in(&dir), ["000004.wal", "CURRENT", "MANIFEST-000001"]);
         assert_eq!(eng.get(b"apple").unwrap(), None);
     }
 
@@ -1236,19 +1574,19 @@ mod tests {
     fn compact_all_reports_old_files_it_could_not_delete() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
         // the reader keeps its file open, so the table is still readable after this.
         // only the delete at the end of compaction fails
-        fs::remove_file(table(&dir, 2)).unwrap();
+        fs::remove_file(table(&dir, 3)).unwrap();
 
         let outcome = eng.compact_all(1).unwrap();
         assert_eq!(outcome.cleanup_failures.len(), 1);
         let (path, err) = &outcome.cleanup_failures[0];
-        assert_eq!(path, &table(&dir, 2));
+        assert_eq!(path, &table(&dir, 3));
         assert_eq!(err.kind(), ErrorKind::NotFound);
 
-        assert_eq!(table_numbers(&eng), [3]);
+        assert_eq!(table_numbers(&eng), [5]);
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
     }
 
@@ -1256,10 +1594,10 @@ mod tests {
     fn failed_compaction_keeps_old_tables_and_the_retry_takes_a_fresh_number() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        // the compaction takes number 3, and something is already there
-        fs::write(table(&dir, 3), b"taken").unwrap();
+        // the compaction takes number 5, and something is already there
+        fs::write(table(&dir, 5), b"taken").unwrap();
 
         let err = eng.compact_all(1).unwrap_err();
         assert!(
@@ -1268,55 +1606,62 @@ mod tests {
             "got {err:?}"
         );
 
-        assert_eq!(fs::read(table(&dir, 3)).unwrap(), b"taken");
-        assert!(table(&dir, 2).exists());
-        assert_eq!(table_numbers(&eng), [2]);
+        assert_eq!(fs::read(table(&dir, 5)).unwrap(), b"taken");
+        assert!(table(&dir, 3).exists());
+        assert_eq!(table_numbers(&eng), [3]);
         assert_eq!(eng.manifest.files().len(), 1);
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
 
         eng.compact_all(1).unwrap();
-        assert_eq!(table_numbers(&eng), [4]);
-        assert!(!table(&dir, 2).exists());
+        assert_eq!(table_numbers(&eng), [6]);
+        assert!(!table(&dir, 3).exists());
     }
 
     #[test]
     fn a_flush_whose_edit_cant_be_saved_keeps_the_memtable() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
         eng.manifest.break_log();
 
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         let err = eng.flush().unwrap_err();
         assert!(
             matches!(err, EngineError::Manifest(ManifestError::Io(_))),
             "got {err:?}"
         );
-        assert_eq!(table_numbers(&eng), [2]);
+        assert_eq!(table_numbers(&eng), [3]);
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
-        // table 3 was written and synced, but nothing names it
-        assert!(table(&dir, 3).exists());
+        // table 5 was written and synced, but nothing names it. wal 6 took over
+        assert!(table(&dir, 5).exists());
 
-        // the retry takes 4 and the manifest's new file takes 5
+        // the retry takes table 7 and wal 8, and the manifest's new file takes 9
         eng.flush().unwrap();
-        assert_eq!(table_numbers(&eng), [2, 4]);
+        assert_eq!(table_numbers(&eng), [3, 7]);
         drop(eng);
 
+        // the reopen rolls the manifest to 10 and deletes table 5 and the old manifests
         let (eng, _) = reopen(&dir);
-        assert_eq!(table_numbers(&eng), [2, 4]);
+        assert_eq!(table_numbers(&eng), [3, 7]);
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
         assert_eq!(
             names_in(&dir),
-            ["000002.sst", "000004.sst", "CURRENT", "MANIFEST-000006"]
+            [
+                "000003.sst",
+                "000007.sst",
+                "000008.wal",
+                "CURRENT",
+                "MANIFEST-000010"
+            ]
         );
     }
 
     #[test]
     fn a_compaction_whose_edit_cant_be_saved_keeps_the_old_tables() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
         eng.manifest.break_log();
 
@@ -1325,18 +1670,24 @@ mod tests {
             matches!(err, EngineError::Manifest(ManifestError::Io(_))),
             "got {err:?}"
         );
-        assert_eq!(table_numbers(&eng), [2, 3]);
-        assert!(table(&dir, 2).exists());
+        assert_eq!(table_numbers(&eng), [3, 5]);
         assert!(table(&dir, 3).exists());
+        assert!(table(&dir, 5).exists());
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
         drop(eng);
 
-        // the compacted table 4 was never saved, so the next open deletes it
+        // the compacted table 7 was never saved, so the next open deletes it
         let (eng, _) = reopen(&dir);
-        assert_eq!(table_numbers(&eng), [2, 3]);
+        assert_eq!(table_numbers(&eng), [3, 5]);
         assert_eq!(
             names_in(&dir),
-            ["000002.sst", "000003.sst", "CURRENT", "MANIFEST-000005"]
+            [
+                "000003.sst",
+                "000005.sst",
+                "000006.wal",
+                "CURRENT",
+                "MANIFEST-000008"
+            ]
         );
     }
 
@@ -1344,11 +1695,11 @@ mod tests {
     fn compact_all_with_a_corrupt_table_keeps_old_tables() {
         let (dir, mut eng) = open_engine();
 
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
-        corrupt_last_data_block(&table(&dir, 2));
+        corrupt_last_data_block(&table(&dir, 3));
 
         let err = eng.compact_all(2).unwrap_err();
         assert!(
@@ -1356,9 +1707,9 @@ mod tests {
             "got {err:?}"
         );
 
-        assert!(table(&dir, 2).exists());
         assert!(table(&dir, 3).exists());
-        assert_eq!(table_numbers(&eng), [2, 3]);
+        assert!(table(&dir, 5).exists());
+        assert_eq!(table_numbers(&eng), [3, 5]);
         assert_eq!(eng.manifest.files().len(), 2);
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
     }
@@ -1369,11 +1720,11 @@ mod tests {
 
         // each record is about 28 bytes, so 1000 of them fill several 4096 byte blocks
         for i in 0..1000 {
-            eng.put(key(i), format!("v{i}").into_bytes());
+            eng.put(key(i), format!("v{i}").into_bytes()).unwrap();
         }
         eng.flush().unwrap();
         for i in (0..1000).step_by(2) {
-            eng.remove(&key(i));
+            eng.remove(&key(i)).unwrap();
         }
         eng.flush().unwrap();
 
@@ -1384,7 +1735,7 @@ mod tests {
         assert_eq!(scan_at(&eng, eng.seq), expected);
 
         eng.compact_all(eng.seq).unwrap();
-        assert_eq!(read_table(&table(&dir, 4)).len(), 500);
+        assert_eq!(read_table(&table(&dir, 7)).len(), 500);
         assert_eq!(scan_at(&eng, eng.seq), expected);
         for i in 0..1000 {
             let want = (i % 2 == 1).then(|| format!("v{i}").into_bytes());
@@ -1397,24 +1748,24 @@ mod tests {
     #[test]
     fn reopen_reads_flushed_data_and_resumes_the_seq() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec()); // seq 1
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap(); // seq 1
         eng.flush().unwrap();
-        eng.put(b"apple".to_vec(), b"green".to_vec()); // seq 2
-        eng.put(b"banana".to_vec(), b"yellow".to_vec()); // seq 3
+        eng.put(b"apple".to_vec(), b"green".to_vec()).unwrap(); // seq 2
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap(); // seq 3
         eng.flush().unwrap();
         drop(eng);
 
         let (mut eng, outcome) = reopen(&dir);
         assert_eq!(outcome.torn_manifest_tail, None);
         assert!(outcome.cleanup_failures.is_empty());
-        assert_eq!(table_numbers(&eng), [2, 3]);
+        assert_eq!(table_numbers(&eng), [3, 5]);
         assert_eq!(eng.seq, 3);
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"green".to_vec()));
         assert_eq!(eng.get_at(b"apple", 1).unwrap(), Some(b"red".to_vec()));
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
 
         // a new write lands above everything on disk
-        eng.put(b"apple".to_vec(), b"blue".to_vec());
+        eng.put(b"apple".to_vec(), b"blue".to_vec()).unwrap();
         assert_eq!(eng.seq, 4);
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"blue".to_vec()));
         assert_eq!(eng.get_at(b"apple", 3).unwrap(), Some(b"green".to_vec()));
@@ -1423,62 +1774,75 @@ mod tests {
     #[test]
     fn reopen_after_a_compaction_sees_only_the_compacted_table() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        eng.remove(b"apple");
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.remove(b"apple").unwrap();
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
         eng.compact_all(3).unwrap();
         drop(eng);
 
         let (eng, _) = reopen(&dir);
-        assert_eq!(table_numbers(&eng), [4]);
+        assert_eq!(table_numbers(&eng), [7]);
         assert_eq!(eng.get(b"apple").unwrap(), None);
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
-        // the old manifest was replaced by 5 and deleted
-        assert_eq!(names_in(&dir), ["000004.sst", "CURRENT", "MANIFEST-000005"]);
+        // the old manifest was replaced by 8 and deleted
+        assert_eq!(
+            names_in(&dir),
+            ["000006.wal", "000007.sst", "CURRENT", "MANIFEST-000008"]
+        );
     }
 
     #[test]
-    fn writes_that_were_never_flushed_are_lost_on_reopen() {
+    fn writes_that_were_never_flushed_come_back_from_the_wal_on_reopen() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         drop(eng);
 
-        // there's no WAL yet, so only flushed data comes back
+        // apple comes from table 3, banana is replayed from wal 4 into the memtable
         let (eng, _) = reopen(&dir);
+        assert_eq!(table_numbers(&eng), [3]);
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
-        assert_eq!(eng.get(b"banana").unwrap(), None);
-        assert_eq!(eng.seq, 1);
+        assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
+        assert!(!eng.memtable.is_empty());
+        assert_eq!(eng.seq, 2);
     }
 
     #[test]
     fn reopen_deletes_leftover_files_and_keeps_everything_else() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
         drop(eng);
-        // a table whose edit never landed, a temp file from a crash, and a file that isn't ours
+        // a table whose edit never landed, a wal below log_number, a temp file
+        // from a crash, and a file that isn't ours
         fs::write(table(&dir, 9), b"orphan").unwrap();
+        fs::write(dir.path().join(wal_name(2)), b"old").unwrap();
         fs::write(dir.path().join("CURRENT.tmp"), b"MANIFEST-000007\n").unwrap();
         fs::write(dir.path().join("notes.txt"), b"hello").unwrap();
 
         let (eng, outcome) = reopen(&dir);
         assert!(outcome.cleanup_failures.is_empty());
-        assert_eq!(table_numbers(&eng), [2]);
+        assert_eq!(table_numbers(&eng), [3]);
         // the new manifest skipped past 9
         assert_eq!(
             names_in(&dir),
-            ["000002.sst", "CURRENT", "MANIFEST-000010", "notes.txt"]
+            [
+                "000003.sst",
+                "000004.wal",
+                "CURRENT",
+                "MANIFEST-000010",
+                "notes.txt"
+            ]
         );
     }
 
     #[test]
     fn reopen_reports_leftovers_it_could_not_delete() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
         drop(eng);
         // a folder can't be deleted with remove_file
@@ -1487,22 +1851,32 @@ mod tests {
         let (eng, outcome) = reopen(&dir);
         assert_eq!(outcome.cleanup_failures.len(), 1);
         assert_eq!(outcome.cleanup_failures[0].0, table(&dir, 9));
-        assert_eq!(table_numbers(&eng), [2]);
+        assert_eq!(table_numbers(&eng), [3]);
         assert_eq!(
             names_in(&dir),
-            ["000002.sst", "000009.sst", "CURRENT", "MANIFEST-000010"]
+            [
+                "000003.sst",
+                "000004.wal",
+                "000009.sst",
+                "CURRENT",
+                "MANIFEST-000010"
+            ]
         );
     }
 
     #[test]
     fn a_torn_manifest_tail_is_reported_and_its_table_cleaned_up() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        let wal = dir.path().join(wal_name(4));
+        let wal_bytes = fs::read(&wal).unwrap();
         eng.flush().unwrap();
         drop(eng);
-        // cut the last edit short, as if the crash hit while table 3's edit was being written
+        // cut the last edit short, as if the crash hit while table 5's edit was being
+        // written. wal 4 is only deleted once that edit is saved, so put it back too
+        fs::write(&wal, wal_bytes).unwrap();
         let manifest = dir.path().join("MANIFEST-000001");
         let len = fs::metadata(&manifest).unwrap().len();
         fs::OpenOptions::new()
@@ -1514,34 +1888,36 @@ mod tests {
 
         let (eng, outcome) = reopen(&dir);
         assert!(outcome.torn_manifest_tail.is_some());
-        assert_eq!(table_numbers(&eng), [2]);
-        assert_eq!(eng.seq, 1);
+        assert_eq!(table_numbers(&eng), [3]);
+        assert_eq!(eng.manifest.log_number(), Some(4));
         assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
-        assert_eq!(eng.get(b"banana").unwrap(), None);
-        // table 3 was never committed, so it's a leftover now
-        assert!(!table(&dir, 3).exists());
+        // banana's flush was lost with the edit, but wal 4 still has it
+        assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
+        assert_eq!(eng.seq, 2);
+        // table 5 was never committed, so it's a leftover now
+        assert!(!table(&dir, 5).exists());
     }
 
     #[test]
     fn a_missing_table_fails_open_and_deletes_nothing() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        eng.put(b"banana".to_vec(), b"yellow".to_vec());
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
         drop(eng);
-        fs::remove_file(table(&dir, 2)).unwrap();
+        fs::remove_file(table(&dir, 3)).unwrap();
         let before = names_in(&dir);
 
         let result = Engine::open(dir.path());
         assert!(
-            matches!(result, Err(EngineError::MissingTable { file_number: 2 })),
+            matches!(result, Err(EngineError::MissingTable { file_number: 3 })),
             "got {:?}",
             result.as_ref().err()
         );
-        // manifest 1 and table 3 are still there. only the new manifest was added
+        // manifest 1, table 5 and wal 6 are still there. only the new manifest was added
         let mut expected = before;
-        expected.push("MANIFEST-000004".to_string());
+        expected.push("MANIFEST-000007".to_string());
         expected.sort();
         assert_eq!(names_in(&dir), expected);
     }
@@ -1549,19 +1925,19 @@ mod tests {
     #[test]
     fn a_table_of_the_wrong_size_fails_open() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
         let size = eng.sstables[0].meta.file_size;
         drop(eng);
-        let mut bytes = fs::read(table(&dir, 2)).unwrap();
+        let mut bytes = fs::read(table(&dir, 3)).unwrap();
         bytes.push(0);
-        fs::write(table(&dir, 2), bytes).unwrap();
+        fs::write(table(&dir, 3), bytes).unwrap();
 
         let result = Engine::open(dir.path());
         assert!(
             matches!(
                 result,
-                Err(EngineError::WrongTableSize { file_number: 2, expected, got })
+                Err(EngineError::WrongTableSize { file_number: 3, expected, got })
                     if expected == size && got == size + 1
             ),
             "got {:?}",
@@ -1572,13 +1948,13 @@ mod tests {
     #[test]
     fn a_corrupt_live_table_fails_open() {
         let (dir, mut eng) = open_engine();
-        eng.put(b"apple".to_vec(), b"red".to_vec());
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
         drop(eng);
         // the last byte is part of the footer's magic, and the size stays the same
-        let mut bytes = fs::read(table(&dir, 2)).unwrap();
+        let mut bytes = fs::read(table(&dir, 3)).unwrap();
         *bytes.last_mut().unwrap() ^= 0xff;
-        fs::write(table(&dir, 2), bytes).unwrap();
+        fs::write(table(&dir, 3), bytes).unwrap();
 
         let result = Engine::open(dir.path());
         assert!(
@@ -1589,7 +1965,7 @@ mod tests {
             "got {:?}",
             result.as_ref().err()
         );
-        assert!(table(&dir, 2).exists());
+        assert!(table(&dir, 3).exists());
     }
 
     #[test]
@@ -1603,5 +1979,719 @@ mod tests {
             result,
             Err(EngineError::Manifest(ManifestError::MissingCurrent))
         ));
+    }
+
+    #[test]
+    fn reopen_keeps_unsaved_wals_and_skips_their_numbers() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        drop(Engine::open(path).unwrap()); // MANIFEST-000001
+
+        // wals a crash left behind before the manifest saved their numbers
+        for name in ["000009.wal", "000002.wal"] {
+            fs::write(path.join(name), []).unwrap();
+        }
+
+        let (mut engine, outcome) = Engine::open(path).unwrap();
+        assert!(outcome.cleanup_failures.is_empty());
+        assert_eq!(engine.manifest.manifest_number(), 10);
+        assert_eq!(engine.manifest.take_file_number(), 11);
+        assert_eq!(engine.manifest.log_number(), None);
+        for name in ["000009.wal", "000002.wal"] {
+            assert!(path.join(name).is_file());
+        }
+    }
+
+    #[test]
+    fn a_wal_without_current_fails_open() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let wal = path.join("000002.wal");
+        fs::write(&wal, b"keep me").unwrap();
+
+        assert!(matches!(
+            Engine::open(path),
+            Err(EngineError::Manifest(ManifestError::MissingCurrent))
+        ));
+        assert_eq!(fs::read(wal).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_batch_is_one_wal_record_and_its_ops_take_seqs_in_order() {
+        let (dir, mut eng) = open_engine();
+        let mut batch = WriteBatch::new();
+        batch.put(b"hello".to_vec(), b"hi".to_vec());
+        batch.put(b"color".to_vec(), b"blue".to_vec());
+        batch.remove(b"hello".to_vec());
+        batch.put(b"hello".to_vec(), b"bye".to_vec());
+        let expected = batch.encode(1).unwrap();
+
+        eng.write(batch).unwrap();
+
+        assert_eq!(eng.seq, 4);
+        assert_eq!(eng.get(b"hello").unwrap(), Some(b"bye".to_vec()));
+        assert_eq!(eng.get(b"color").unwrap(), Some(b"blue".to_vec()));
+        assert_eq!(eng.get_at(b"hello", 1).unwrap(), Some(b"hi".to_vec()));
+        assert_eq!(eng.get_at(b"hello", 3).unwrap(), None);
+        let wal = eng.manifest.log_number().unwrap();
+        assert_eq!(wal_records(&dir, wal), [expected]);
+    }
+
+    #[test]
+    fn put_remove_and_write_share_one_seq_counter() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"1".to_vec()).unwrap();
+        let wal = eng.manifest.log_number().unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"b".to_vec(), b"2".to_vec());
+        batch.put(b"c".to_vec(), b"3".to_vec());
+        let middle = batch.encode(2).unwrap();
+        eng.write(batch).unwrap();
+        eng.remove(b"a").unwrap();
+
+        let mut first = WriteBatch::new();
+        first.put(b"a".to_vec(), b"1".to_vec());
+        let mut last = WriteBatch::new();
+        last.remove(b"a".to_vec());
+        assert_eq!(
+            wal_records(&dir, wal),
+            [first.encode(1).unwrap(), middle, last.encode(4).unwrap()]
+        );
+        assert_eq!(eng.seq, 4);
+        assert_eq!(eng.get_at(b"a", 3).unwrap(), Some(b"1".to_vec()));
+        assert_eq!(eng.get(b"a").unwrap(), None);
+    }
+
+    #[test]
+    fn an_empty_batch_writes_nothing_and_takes_no_seq() {
+        let (dir, mut eng) = open_engine();
+        let before = names_in(&dir);
+        eng.write(WriteBatch::new()).unwrap();
+        assert_eq!(eng.seq, 0);
+        assert_eq!(names_in(&dir), before);
+        assert_eq!(eng.manifest.log_number(), None);
+
+        eng.remove(b"missing").unwrap();
+        let wal = eng.manifest.log_number().unwrap();
+        let before = wal_records(&dir, wal);
+        eng.write(WriteBatch::new()).unwrap();
+        assert_eq!(eng.seq, 1);
+        assert_eq!(wal_records(&dir, wal), before);
+    }
+
+    #[test]
+    fn the_first_write_saves_its_wal_in_the_manifest() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"k".to_vec(), b"v".to_vec()).unwrap();
+        let number = eng.manifest.log_number().unwrap();
+        drop(eng);
+
+        let reopened = Manifest::open(dir.path()).unwrap().manifest;
+        assert_eq!(reopened.log_number(), Some(number));
+        assert_eq!(wal_records(&dir, number).len(), 1);
+    }
+
+    #[test]
+    fn a_first_write_whose_wal_cant_be_saved_is_not_visible() {
+        let (_dir, mut eng) = open_engine();
+        eng.manifest.break_log();
+        assert!(matches!(
+            eng.put(b"k".to_vec(), b"v".to_vec()),
+            Err(EngineError::Manifest(ManifestError::Io(_)))
+        ));
+        assert_eq!(eng.manifest.log_number(), None);
+        assert_eq!(eng.seq, 0);
+        assert_eq!(eng.get_at(b"k", u64::MAX).unwrap(), None);
+    }
+
+    #[test]
+    fn a_failed_wal_append_hides_the_whole_batch() {
+        let (_dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"old".to_vec()).unwrap();
+        eng.break_wal();
+        let mut batch = WriteBatch::new();
+        batch.remove(b"a".to_vec());
+        batch.put(b"b".to_vec(), b"new".to_vec());
+        assert!(matches!(
+            eng.write(batch),
+            Err(EngineError::Wal(WalError::Io(_)))
+        ));
+        assert_eq!(eng.seq, 1);
+        // read past eng.seq, so a half applied batch can't hide behind it
+        assert_eq!(eng.get_at(b"a", u64::MAX).unwrap(), Some(b"old".to_vec()));
+        assert_eq!(eng.get_at(b"b", u64::MAX).unwrap(), None);
+    }
+
+    #[test]
+    fn a_batch_past_the_max_seq_is_rejected_but_the_last_seq_still_works() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"old".to_vec()).unwrap();
+        let wal = eng.manifest.log_number().unwrap();
+        let before = wal_records(&dir, wal);
+        eng.seq = u64::MAX - 1;
+        let mut batch = WriteBatch::new();
+        batch.remove(b"a".to_vec());
+        batch.put(b"b".to_vec(), b"new".to_vec());
+        assert!(matches!(
+            eng.write(batch),
+            Err(EngineError::SequenceOverflow)
+        ));
+        assert_eq!(eng.seq, u64::MAX - 1);
+        assert_eq!(eng.get_at(b"a", u64::MAX).unwrap(), Some(b"old".to_vec()));
+        assert_eq!(eng.get_at(b"b", u64::MAX).unwrap(), None);
+        assert_eq!(wal_records(&dir, wal), before);
+
+        eng.remove(b"a").unwrap();
+        assert_eq!(eng.seq, u64::MAX);
+        assert!(matches!(
+            eng.put(b"x".to_vec(), b"overflow".to_vec()),
+            Err(EngineError::SequenceOverflow)
+        ));
+        assert_eq!(eng.seq, u64::MAX);
+        assert_eq!(eng.get(b"a").unwrap(), None);
+        assert_eq!(eng.get(b"x").unwrap(), None);
+        let records = wal_records(&dir, wal);
+        assert_eq!(records.len(), before.len() + 1);
+        let (_, start) = WriteBatch::decode(records.last().unwrap()).unwrap();
+        assert_eq!(start, u64::MAX);
+    }
+
+    #[test]
+    fn unflushed_writes_survive_two_reopens() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"hello".to_vec(), b"hi".to_vec()).unwrap();
+        let first = eng.manifest.log_number().unwrap();
+        let original = fs::read(wal_path(&dir, first)).unwrap();
+        drop(eng);
+
+        let (mut eng, _) = reopen(&dir);
+        assert_eq!(eng.get(b"hello").unwrap(), Some(b"hi".to_vec()));
+        assert_eq!(eng.seq, 1);
+        assert_eq!(wal_numbers(&dir), [first]);
+        eng.put(b"color".to_vec(), b"blue".to_vec()).unwrap();
+        assert_eq!(eng.manifest.log_number(), Some(first));
+        assert_eq!(eng.seq, 2);
+        let numbers = wal_numbers(&dir);
+        assert_eq!(numbers.len(), 2);
+        assert_eq!(numbers[0], first);
+        assert_eq!(fs::read(wal_path(&dir, first)).unwrap(), original);
+        drop(eng);
+
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.seq, 2);
+        assert_eq!(scan_at(&eng, 1), [kv(b"hello", b"hi")]);
+        assert_eq!(
+            scan_at(&eng, 2),
+            [kv(b"color", b"blue"), kv(b"hello", b"hi")]
+        );
+        assert_eq!(wal_numbers(&dir), numbers);
+    }
+
+    #[test]
+    fn reopen_replays_every_version_and_tombstone_at_its_seq() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"first".to_vec()).unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"a".to_vec(), b"second".to_vec());
+        batch.put(b"b".to_vec(), vec![7; 70_000]);
+        batch.remove(b"a".to_vec());
+        eng.write(batch).unwrap();
+        drop(eng);
+
+        let (mut eng, _) = reopen(&dir);
+        assert_eq!(eng.seq, 4);
+        assert_eq!(eng.get_at(b"a", 1).unwrap(), Some(b"first".to_vec()));
+        assert_eq!(eng.get_at(b"a", 2).unwrap(), Some(b"second".to_vec()));
+        assert_eq!(eng.get_at(b"b", 2).unwrap(), None);
+        assert_eq!(eng.get_at(b"b", 3).unwrap(), Some(vec![7; 70_000]));
+        assert_eq!(eng.get(b"a").unwrap(), None);
+        eng.put(b"a".to_vec(), b"third".to_vec()).unwrap();
+        assert_eq!(eng.seq, 5);
+        assert_eq!(eng.get_at(b"a", 4).unwrap(), None);
+        assert_eq!(eng.get(b"a").unwrap(), Some(b"third".to_vec()));
+    }
+
+    #[test]
+    fn reopen_drops_a_torn_batch_and_later_writes_still_land() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"safe".to_vec()).unwrap();
+        let path = wal_path(&dir, eng.manifest.log_number().unwrap());
+        let mut batch = WriteBatch::new();
+        batch.remove(b"a".to_vec());
+        batch.put(b"b".to_vec(), vec![9; 70_000]);
+        eng.write(batch).unwrap();
+        drop(eng);
+
+        // a crash mid-record, so the last byte of its last fragment is missing
+        let len = fs::metadata(&path).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+
+        let (mut eng, _) = reopen(&dir);
+        assert_eq!(eng.seq, 1);
+        assert_eq!(eng.get_at(b"a", u64::MAX).unwrap(), Some(b"safe".to_vec()));
+        assert_eq!(eng.get_at(b"b", u64::MAX).unwrap(), None);
+        eng.put(b"c".to_vec(), b"later".to_vec()).unwrap();
+        drop(eng);
+
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.seq, 2);
+        assert_eq!(scan_at(&eng, 2), [kv(b"a", b"safe"), kv(b"c", b"later")]);
+    }
+
+    #[test]
+    fn reopen_skips_wals_below_log_number_and_keeps_the_manifest_seq() {
+        let dir = tempdir().unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
+        let old = manifest.take_file_number();
+        let live = manifest.take_file_number();
+        // garbage below log_number is never read
+        fs::write(wal_path(&dir, old), [0xff; 64]).unwrap();
+        let mut writer = LogWriter::create(&wal_path(&dir, live)).unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"k".to_vec(), b"v".to_vec());
+        writer.add_record(&batch.encode(8).unwrap()).unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+        // last_seq 8 is saved without a flush
+        let edit = VersionEdit {
+            log_number: Some(live),
+            ..Default::default()
+        };
+        manifest.append(edit, 8).unwrap();
+        drop(manifest);
+
+        let (mut eng, _) = reopen(&dir);
+        assert_eq!(eng.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(eng.seq, 8);
+        eng.remove(b"k").unwrap();
+        assert_eq!(eng.seq, 9);
+    }
+
+    #[test]
+    fn reopen_with_an_empty_wal_keeps_the_manifest_seq() {
+        let dir = tempdir().unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
+        let number = manifest.take_file_number();
+        fs::write(wal_path(&dir, number), []).unwrap();
+        let edit = VersionEdit {
+            log_number: Some(number),
+            ..Default::default()
+        };
+        manifest.append(edit, 12).unwrap();
+        drop(manifest);
+
+        let (mut eng, _) = reopen(&dir);
+        assert_eq!(eng.seq, 12);
+        eng.put(b"k".to_vec(), b"v".to_vec()).unwrap();
+        assert_eq!(eng.seq, 13);
+    }
+
+    #[test]
+    fn a_missing_wal_at_log_number_fails_open_even_with_newer_wals() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"v".to_vec()).unwrap();
+        let first = eng.manifest.log_number().unwrap();
+        drop(eng);
+        fs::remove_file(wal_path(&dir, first)).unwrap();
+        let newer = wal_path(&dir, first + 1);
+        fs::write(&newer, []).unwrap();
+        assert!(matches!(
+            Engine::open(dir.path()),
+            Err(EngineError::MissingWal { file_number }) if file_number == first
+        ));
+        assert!(newer.exists());
+    }
+
+    #[test]
+    fn a_corrupt_wal_fails_open_and_deletes_nothing() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"v".to_vec()).unwrap();
+        let path = wal_path(&dir, eng.manifest.log_number().unwrap());
+        drop(eng);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let leftover = table(&dir, 99);
+        fs::write(&leftover, b"untouched").unwrap();
+
+        assert!(matches!(
+            Engine::open(dir.path()),
+            Err(EngineError::WalRead { .. })
+        ));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(fs::read(leftover).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn an_unreadable_wal_fails_open_with_its_number() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"v".to_vec()).unwrap();
+        let wal = eng.manifest.log_number().unwrap();
+        drop(eng);
+        fs::remove_file(wal_path(&dir, wal)).unwrap();
+        fs::create_dir(wal_path(&dir, wal)).unwrap();
+
+        assert!(matches!(
+            Engine::open(dir.path()),
+            Err(EngineError::WalRead { file_number, source: LogReaderError::Io(_) })
+                if file_number == wal
+        ));
+    }
+
+    #[test]
+    fn a_wal_record_that_isnt_a_batch_fails_open() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"v".to_vec()).unwrap();
+        let next = eng.manifest.take_file_number();
+        drop(eng);
+        let mut writer = LogWriter::create(&wal_path(&dir, next)).unwrap();
+        writer.add_record(&[0; 12]).unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+
+        assert!(matches!(
+            Engine::open(dir.path()),
+            Err(EngineError::WalDecode { file_number, .. }) if file_number == next
+        ));
+    }
+
+    #[test]
+    fn flush_saves_the_table_and_the_new_log_number_in_one_edit() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"hello".to_vec(), b"hi".to_vec()).unwrap();
+        let old = eng.manifest.log_number().unwrap();
+        let before = manifest_edits(&dir).len();
+
+        assert!(eng.flush().unwrap().cleanup_failures.is_empty());
+        let new = eng.wal.as_ref().unwrap().number();
+        let edits = manifest_edits(&dir);
+        assert_eq!(edits.len(), before + 1);
+        let edit = &edits[before];
+        assert_eq!(edit.new_files.len(), 1);
+        let table_id = edit.new_files[0].file_number;
+        assert!(old < table_id && table_id < new);
+        assert_eq!(edit.log_number, Some(new));
+        assert_eq!(edit.last_seq, Some(1));
+        assert_eq!(eng.manifest.log_number(), Some(new));
+        assert_eq!(table_numbers(&eng), [table_id]);
+        assert!(eng.memtable.is_empty());
+        assert!(wal_path(&dir, new).is_file());
+        assert!(!wal_path(&dir, old).exists());
+        assert_eq!(eng.get(b"hello").unwrap(), Some(b"hi".to_vec()));
+    }
+
+    #[test]
+    fn empty_flush_keeps_the_wal_and_takes_no_number() {
+        let (dir, mut eng) = open_engine();
+        let before = names_in(&dir);
+        eng.flush().unwrap();
+        assert_eq!(names_in(&dir), before);
+        assert!(eng.wal.is_none());
+        eng.remove(b"x").unwrap();
+        assert_eq!(eng.manifest.log_number(), Some(2));
+
+        eng.flush().unwrap();
+        let current = eng.wal.as_ref().unwrap().number();
+        let before = names_in(&dir);
+        let edits = manifest_edits(&dir);
+        eng.flush().unwrap();
+        assert_eq!(names_in(&dir), before);
+        assert_eq!(eng.wal.as_ref().unwrap().number(), current);
+        assert_eq!(manifest_edits(&dir), edits);
+        assert_eq!(eng.manifest.take_file_number(), current + 1);
+    }
+
+    #[test]
+    fn a_replayed_memtable_can_flush_before_any_new_write() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"1".to_vec()).unwrap();
+        let first = eng.manifest.log_number().unwrap();
+        drop(eng);
+        let (mut eng, _) = reopen(&dir);
+        eng.put(b"b".to_vec(), b"2".to_vec()).unwrap();
+        let second = eng.wal.as_ref().unwrap().number();
+        assert!(second > first);
+        drop(eng);
+
+        let (mut eng, _) = reopen(&dir);
+        assert!(eng.wal.is_none());
+        assert!(!eng.memtable.is_empty());
+        eng.flush().unwrap();
+        let next = eng.wal.as_ref().unwrap().number();
+        assert!(next > second);
+        assert_eq!(eng.manifest.log_number(), Some(next));
+        assert!(!wal_path(&dir, first).exists());
+        assert!(!wal_path(&dir, second).exists());
+        drop(eng);
+
+        let (eng, _) = reopen(&dir);
+        assert!(eng.memtable.is_empty());
+        assert_eq!(eng.seq, 2);
+        assert_eq!(eng.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(eng.get(b"b").unwrap(), Some(b"2".to_vec()));
+    }
+
+    #[test]
+    fn a_flush_whose_new_wal_name_is_taken_keeps_the_old_wal() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"1".to_vec()).unwrap();
+        let old = eng.wal.as_ref().unwrap().number();
+        // the table takes old + 1, so the rotation asks for old + 2
+        let taken = wal_path(&dir, old + 2);
+        fs::write(&taken, b"taken").unwrap();
+        let edits = manifest_edits(&dir);
+        assert!(matches!(
+            eng.flush(),
+            Err(EngineError::Wal(WalError::Io(e))) if e.kind() == ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read(&taken).unwrap(), b"taken");
+        assert_eq!(manifest_edits(&dir), edits);
+        assert!(eng.sstables.is_empty());
+        assert_eq!(eng.wal.as_ref().unwrap().number(), old);
+        assert_eq!(eng.get(b"a").unwrap(), Some(b"1".to_vec()));
+        fs::remove_file(taken).unwrap();
+        eng.put(b"b".to_vec(), b"2".to_vec()).unwrap();
+        drop(eng);
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(eng.get(b"b").unwrap(), Some(b"2".to_vec()));
+    }
+
+    #[test]
+    fn a_flush_whose_edit_cant_be_saved_keeps_the_old_log_number() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"old".to_vec()).unwrap();
+        let old = eng.manifest.log_number().unwrap();
+        eng.manifest.break_log();
+        assert!(matches!(eng.flush(), Err(EngineError::Manifest(_))));
+        let new = eng.wal.as_ref().unwrap().number();
+        assert!(new > old);
+        assert_eq!(eng.manifest.log_number(), Some(old));
+        assert!(eng.sstables.is_empty());
+        assert!(!eng.memtable.is_empty());
+        let old_bytes = fs::read(wal_path(&dir, old)).unwrap();
+        eng.put(b"a".to_vec(), b"new".to_vec()).unwrap();
+        assert_eq!(fs::read(wal_path(&dir, old)).unwrap(), old_bytes);
+        assert!(fs::metadata(wal_path(&dir, new)).unwrap().len() > 0);
+        drop(eng);
+
+        let (eng, _) = reopen(&dir);
+        assert!(eng.sstables.is_empty());
+        assert_eq!(eng.get_at(b"a", 1).unwrap(), Some(b"old".to_vec()));
+        assert_eq!(eng.get(b"a").unwrap(), Some(b"new".to_vec()));
+        assert_eq!(eng.seq, 2);
+    }
+
+    #[test]
+    fn a_retried_flush_deletes_both_old_wals() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"1".to_vec()).unwrap();
+        let first = eng.manifest.log_number().unwrap();
+        eng.manifest.break_log();
+        assert!(matches!(eng.flush(), Err(EngineError::Manifest(_))));
+        let second = eng.wal.as_ref().unwrap().number();
+        assert!(second > first);
+        eng.remove(b"a").unwrap();
+        eng.flush().unwrap();
+        let third = eng.wal.as_ref().unwrap().number();
+        assert!(third > second);
+        assert!(!wal_path(&dir, first).exists());
+        assert!(!wal_path(&dir, second).exists());
+        drop(eng);
+
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.manifest.log_number(), Some(third));
+        assert!(eng.memtable.is_empty());
+        assert_eq!(eng.get_at(b"a", 1).unwrap(), Some(b"1".to_vec()));
+        assert_eq!(eng.get(b"a").unwrap(), None);
+    }
+
+    /// Rebuilds the disk after a crash in a flush's manifest sync, with its edit saved or torn
+    fn crash_during_the_flush_edit(torn: bool) {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"hello".to_vec(), b"hi".to_vec()).unwrap();
+        let first = eng.manifest.log_number().unwrap();
+        let old_path = wal_path(&dir, first);
+        let old_bytes = fs::read(&old_path).unwrap();
+        let manifest = current_manifest(&dir);
+        let offset = fs::metadata(&manifest).unwrap().len();
+        eng.flush().unwrap();
+        let table_id = table_numbers(&eng)[0];
+        let next = eng.wal.as_ref().unwrap().number();
+        assert!(next > first);
+        eng.put(b"later".to_vec(), b"yes".to_vec()).unwrap();
+        drop(eng);
+
+        fs::write(&old_path, old_bytes).unwrap();
+        if torn {
+            let len = fs::metadata(&manifest).unwrap().len();
+            assert!(len > offset);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&manifest)
+                .unwrap()
+                .set_len(len - 1)
+                .unwrap();
+        }
+        let (eng, outcome) = reopen(&dir);
+        assert_eq!(outcome.torn_manifest_tail, torn.then_some(offset));
+        assert_eq!(eng.seq, 2);
+        assert_eq!(eng.get(b"hello").unwrap(), Some(b"hi".to_vec()));
+        assert_eq!(eng.get(b"later").unwrap(), Some(b"yes".to_vec()));
+        assert!(wal_path(&dir, next).is_file());
+        if torn {
+            assert_eq!(eng.manifest.log_number(), Some(first));
+            assert!(eng.sstables.is_empty());
+            assert_eq!(eng.memtable.iter().count(), 2);
+            assert!(old_path.is_file());
+            assert!(!table(&dir, table_id).exists());
+        } else {
+            assert_eq!(eng.manifest.log_number(), Some(next));
+            assert_eq!(table_numbers(&eng), [table_id]);
+            assert_eq!(eng.memtable.iter().count(), 1);
+            assert!(!old_path.exists());
+        }
+    }
+
+    #[test]
+    fn a_crash_after_the_flush_edit_replays_only_the_later_write() {
+        crash_during_the_flush_edit(false);
+    }
+
+    #[test]
+    fn a_crash_mid_flush_edit_replays_both_wals_and_deletes_the_table() {
+        crash_during_the_flush_edit(true);
+    }
+
+    #[test]
+    fn flush_reports_old_wals_it_could_not_delete() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"key".to_vec(), b"value".to_vec()).unwrap();
+        // a folder with a wal name makes remove_file fail
+        let blocked = wal_path(&dir, eng.manifest.take_file_number());
+        fs::create_dir(&blocked).unwrap();
+        let outcome = eng.flush().unwrap();
+        assert!(
+            outcome
+                .cleanup_failures
+                .iter()
+                .any(|(path, _)| path == &blocked)
+        );
+        assert!(eng.memtable.is_empty());
+        assert_eq!(eng.get(b"key").unwrap(), Some(b"value".to_vec()));
+        drop(eng);
+        let (eng, outcome) = reopen(&dir);
+        assert!(
+            outcome
+                .cleanup_failures
+                .iter()
+                .any(|(path, _)| path == &blocked)
+        );
+        assert_eq!(eng.get(b"key").unwrap(), Some(b"value".to_vec()));
+    }
+
+    #[test]
+    fn compaction_keeps_the_log_number_and_unflushed_writes() {
+        let (dir, mut eng) = open_engine();
+        for key in [b"a", b"b"] {
+            eng.put(key.to_vec(), b"stored".to_vec()).unwrap();
+            eng.flush().unwrap();
+        }
+        eng.put(b"c".to_vec(), b"pending".to_vec()).unwrap();
+        let active = eng.wal.as_ref().unwrap().number();
+        eng.compact_all(eng.seq).unwrap();
+        assert_eq!(eng.manifest.log_number(), Some(active));
+        assert!(wal_path(&dir, active).is_file());
+        drop(eng);
+
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.get(b"c").unwrap(), Some(b"pending".to_vec()));
+        assert_eq!(eng.seq, 3);
+    }
+
+    #[test]
+    fn a_flush_whose_table_cant_be_created_keeps_the_wal() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"k".to_vec(), b"v".to_vec()).unwrap();
+        let old = eng.wal.as_ref().unwrap().number();
+        let taken = table(&dir, old + 1);
+        fs::write(&taken, b"taken").unwrap();
+        let before = names_in(&dir);
+        assert!(matches!(eng.flush(), Err(EngineError::Build(_))));
+        assert_eq!(eng.manifest.log_number(), Some(old));
+        assert_eq!(eng.wal.as_ref().unwrap().number(), old);
+        assert_eq!(names_in(&dir), before);
+        assert_eq!(fs::read(taken).unwrap(), b"taken");
+        assert_eq!(eng.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert!(eng.sstables.is_empty());
+    }
+
+    #[test]
+    fn a_first_wal_that_cant_be_saved_is_retried_with_a_fresh_one() {
+        let (dir, mut eng) = open_engine();
+        eng.manifest.break_log();
+        assert!(eng.put(b"a".to_vec(), b"1".to_vec()).is_err());
+        assert_eq!(wal_numbers(&dir), [2]);
+
+        eng.put(b"a".to_vec(), b"1".to_vec()).unwrap();
+        let wal = eng.manifest.log_number().unwrap();
+        assert!(wal > 2);
+        assert_eq!(wal_numbers(&dir), [2, wal]);
+        assert_eq!(eng.seq, 1);
+        drop(eng);
+
+        let (eng, outcome) = reopen(&dir);
+        assert!(outcome.cleanup_failures.is_empty());
+        assert_eq!(wal_numbers(&dir), [wal]);
+        assert_eq!(eng.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(eng.seq, 1);
+    }
+
+    #[test]
+    fn a_torn_tail_in_an_older_wal_does_not_stop_replay() {
+        let dir = tempdir().unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
+        let older = manifest.take_file_number();
+        let newer = manifest.take_file_number();
+        let mut kept = WriteBatch::new();
+        kept.put(b"a".to_vec(), b"1".to_vec());
+        let mut torn = WriteBatch::new();
+        torn.put(b"b".to_vec(), b"lost".to_vec());
+        let mut later = WriteBatch::new();
+        later.put(b"c".to_vec(), b"3".to_vec());
+
+        let mut writer = LogWriter::create(&wal_path(&dir, older)).unwrap();
+        writer.add_record(&kept.encode(1).unwrap()).unwrap();
+        writer.add_record(&torn.encode(2).unwrap()).unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(wal_path(&dir, older))
+            .unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        drop(file);
+
+        let mut writer = LogWriter::create(&wal_path(&dir, newer)).unwrap();
+        writer.add_record(&later.encode(2).unwrap()).unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+        let edit = VersionEdit {
+            log_number: Some(older),
+            ..Default::default()
+        };
+        manifest.append(edit, 0).unwrap();
+        drop(manifest);
+
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.seq, 2);
+        assert_eq!(scan_at(&eng, 2), [kv(b"a", b"1"), kv(b"c", b"3")]);
+        assert_eq!(eng.get(b"b").unwrap(), None);
     }
 }
