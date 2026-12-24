@@ -59,6 +59,18 @@ pub(crate) enum BlockError {
     TooLarge(TryFromIntError),
 }
 
+impl From<TryFromIntError> for BlockError {
+    fn from(value: TryFromIntError) -> Self {
+        Self::TooLarge(value)
+    }
+}
+
+impl From<record::DecodeError> for BlockError {
+    fn from(value: record::DecodeError) -> Self {
+        Self::Decode(value)
+    }
+}
+
 impl BlockBuilder {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -74,9 +86,8 @@ impl BlockBuilder {
     /// Returns [`BlockError::TooLarge`] if the key or value is too long to encode, or the
     /// records have grown past `u32::MAX` bytes
     pub(crate) fn add(&mut self, key: &InternalKey, entry: &Entry) -> Result<(), BlockError> {
-        let encoded = record::encode(key, entry).map_err(BlockError::TooLarge)?;
-        self.offsets
-            .push(u32::try_from(self.records_size()).map_err(BlockError::TooLarge)?);
+        let encoded = record::encode(key, entry)?;
+        self.offsets.push(u32::try_from(self.records_size())?);
         self.buf.extend_from_slice(&encoded);
         Ok(())
     }
@@ -88,7 +99,7 @@ impl BlockBuilder {
     ///
     /// Returns [`BlockError::TooLarge`] if there are more than `u32::MAX` records
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, BlockError> {
-        let n = u32::try_from(self.offsets.len()).map_err(BlockError::TooLarge)?;
+        let n = u32::try_from(self.offsets.len())?;
 
         // add the offsets
         for offset in self.offsets {
@@ -212,7 +223,7 @@ impl Block {
         } else {
             self.offsets_start
         };
-        match record::decode(&self.data[start..end]).map_err(BlockError::Decode)? {
+        match record::decode(&self.data[start..end])? {
             Some((record, consumed)) if consumed == end - start => Ok(record),
             _ => Err(BlockError::BadOffsets),
         }

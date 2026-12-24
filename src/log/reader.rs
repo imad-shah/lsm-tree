@@ -62,6 +62,12 @@ pub(crate) enum LogReaderError {
     Corrupt { offset: u64, cause: Corruption },
 }
 
+impl From<io::Error> for LogReaderError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
 /// What's wrong with a [`LogReaderError::Corrupt`] fragment
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Corruption {
@@ -237,7 +243,7 @@ impl LogReader {
                         offset: self.block_start + self.block_offset as u64,
                     });
                 }
-                self.read_next_block().map_err(LogReaderError::Io)?;
+                self.read_next_block()?;
                 continue;
             }
             let start = self.block_start + self.block_offset as u64;
@@ -251,7 +257,7 @@ impl LogReader {
                 Err(FragmentError::Truncated) if self.in_last_block => {
                     return Err(LogReaderError::TornTail { offset: start });
                 }
-                Err(_) if self.check_zeros_to_the_end().map_err(LogReaderError::Io)? => {
+                Err(_) if self.check_zeros_to_the_end()? => {
                     return Err(LogReaderError::TornTail { offset: start });
                 }
                 Err(e) => {

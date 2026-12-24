@@ -56,7 +56,6 @@
 use crate::{
     engine::{
         filenames::{self, CURRENT, CURRENT_TEMP, FileKind, manifest_name},
-        sync_dir,
         version_edit::{FileMeta, VersionEdit, VersionEditDecodeError},
     },
     keys::SeqNum,
@@ -87,6 +86,12 @@ pub(crate) enum ManifestError {
 impl From<io::Error> for ManifestError {
     fn from(value: io::Error) -> Self {
         Self::Io(value)
+    }
+}
+
+impl From<VersionEditDecodeError> for ManifestError {
+    fn from(value: VersionEditDecodeError) -> Self {
+        Self::Decode(value)
     }
 }
 
@@ -197,7 +202,7 @@ impl Manifest {
         for record in lr {
             match record {
                 Ok(bytes) => {
-                    let edit = VersionEdit::decode(&bytes).map_err(ManifestError::Decode)?;
+                    let edit = VersionEdit::decode(&bytes)?;
                     state.apply(edit);
                 }
                 // a torn tail is always the reader's last item, so the state so far is final
@@ -342,7 +347,7 @@ impl Manifest {
         // the rename is the switch
         fs::rename(dir.join(CURRENT_TEMP), dir.join(CURRENT))?;
         // sync the folder so the rename itself survives a crash
-        sync_dir(dir)?;
+        super::sync_dir(dir)?;
         Ok(())
     }
 }

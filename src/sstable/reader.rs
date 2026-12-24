@@ -43,6 +43,24 @@ pub(crate) enum SsTableReaderError {
     BadIndexEntry,
 }
 
+impl From<io::Error> for SsTableReaderError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<FormatError> for SsTableReaderError {
+    fn from(value: FormatError) -> Self {
+        Self::Format(value)
+    }
+}
+
+impl From<BlockError> for SsTableReaderError {
+    fn from(value: BlockError) -> Self {
+        Self::Block(value)
+    }
+}
+
 /// An open SSTable, with its index block in memory
 ///
 /// The data blocks stay on disk. Each `get` reads one of them, and [`SsTableIter`]
@@ -78,20 +96,19 @@ impl SsTableReader {
     ///   right before the footer, or the index is empty
     /// - [`SsTableReaderError::Block`] if the metaindex or index block is corrupt
     pub(crate) fn open(path: &Path) -> Result<Self, SsTableReaderError> {
-        let f = File::open(path).map_err(SsTableReaderError::Io)?;
+        let f = File::open(path)?;
         // the footer is always the last 40 bytes, so the file size says where it starts
-        let file_size = f.metadata().map_err(SsTableReaderError::Io)?.len();
+        let file_size = f.metadata()?.len();
         if file_size < Footer::ENCODED_SIZE as u64 {
             return Err(SsTableReaderError::TooShort);
         }
         let mut buf = [0u8; Footer::ENCODED_SIZE];
         let footer_start = file_size - Footer::ENCODED_SIZE as u64;
-        f.read_exact_at(&mut buf, footer_start)
-            .map_err(SsTableReaderError::Io)?;
+        f.read_exact_at(&mut buf, footer_start)?;
 
         // nothing in the footer can be trusted yet, so its handles get checked before
         // anything is read through them
-        let footer = Footer::decode(&buf).map_err(SsTableReaderError::Format)?;
+        let footer = Footer::decode(&buf)?;
 
         // if the index block doesn't end where the footer starts, bad layout
         // also checks to make sure they don't overflow
@@ -152,17 +169,14 @@ impl SsTableReader {
         // position of the first index key >= target, which picks the only block that
         // can hold target. len() means every index key is smaller, so target is past
         // the end of the table
-        let i = self
-            .index
-            .seek_pos(target)
-            .map_err(SsTableReaderError::Block)?;
+        let i = self.index.seek_pos(target)?;
         if i == self.index.len() {
             return Ok(None);
         }
 
         // read that block from disk and search it the same way
         let block = self.data_block(i)?;
-        match block.seek(target).map_err(SsTableReaderError::Block)? {
+        match block.seek(target)? {
             Some(r) if r.key.user_key == target.user_key => Ok(Some(r.entry)),
             // landed on the next user key, so this table has no visible version
             Some(_) => Ok(None),
@@ -186,13 +200,13 @@ impl SsTableReader {
     /// - [`SsTableReaderError::Format`] if its value isn't a 16 byte handle
     /// - anything [`SsTableReader::read_block`] returns
     fn data_block(&self, i: usize) -> Result<Block, SsTableReaderError> {
-        let index_record = self.index.record_at(i).map_err(SsTableReaderError::Block)?;
+        let index_record = self.index.record_at(i)?;
 
         // turn the index record's value back into the handle the builder stored
         let Entry::Value(bytes) = index_record.entry else {
             return Err(SsTableReaderError::BadIndexEntry);
         };
-        let handle = BlockHandle::decode(&bytes).map_err(SsTableReaderError::Format)?;
+        let handle = BlockHandle::decode(&bytes)?;
 
         // read and check the block that handle points at. data blocks all sit before
         // the metaindex, so that's as far as the handle can reach
@@ -233,11 +247,10 @@ impl SsTableReader {
         // read_exact_at reads at a byte position without moving the file's cursor, so
         // a shared &File is enough
         let mut buf = vec![0u8; handle.size as usize];
-        file.read_exact_at(&mut buf, handle.offset)
-            .map_err(SsTableReaderError::Io)?;
+        file.read_exact_at(&mut buf, handle.offset)?;
 
         // checks the checksum and offsets. records get decoded later, one at a time
-        Block::decode(buf).map_err(SsTableReaderError::Block)
+        Ok(Block::decode(buf)?)
     }
 }
 

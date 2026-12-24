@@ -156,6 +156,30 @@ pub(crate) enum EngineError {
     },
 }
 
+impl From<ManifestError> for EngineError {
+    fn from(value: ManifestError) -> Self {
+        Self::Manifest(value)
+    }
+}
+
+impl From<io::Error> for EngineError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<SsTableBuilderError> for EngineError {
+    fn from(value: SsTableBuilderError) -> Self {
+        Self::Build(value)
+    }
+}
+
+impl From<SsTableReaderError> for EngineError {
+    fn from(value: SsTableReaderError) -> Self {
+        Self::Read(value)
+    }
+}
+
 /// What [`Engine::open`] reports along with the engine
 ///
 /// Neither of these stops the engine from opening
@@ -204,7 +228,7 @@ impl Engine {
         let ManifestOpen {
             manifest,
             torn_tail,
-        } = Manifest::open(dir).map_err(EngineError::Manifest)?;
+        } = Manifest::open(dir)?;
         for meta in manifest.files() {
             let handle = Engine::open_table(dir, meta.clone())?;
             sstables.push(handle);
@@ -251,7 +275,7 @@ impl Engine {
                 got: path_len,
             });
         }
-        let reader = Arc::new(SsTableReader::open(&path).map_err(EngineError::Read)?);
+        let reader = Arc::new(SsTableReader::open(&path)?);
         Ok(SsTableHandle { meta, reader })
     }
 
@@ -354,7 +378,7 @@ impl Engine {
             seq: read_seq,
         };
         for handle in self.sstables.iter().rev() {
-            let got = handle.reader.get(&ikey).map_err(EngineError::Read)?;
+            let got = handle.reader.get(&ikey)?;
             match got {
                 Some(Entry::Value(v)) => return Ok(Some(v)),
                 Some(Entry::Tombstone) => return Ok(None),
@@ -440,19 +464,16 @@ impl Engine {
         }
         let file_number = self.manifest.take_file_number();
         let path = self.table_path(file_number);
-        let mut builder =
-            SsTableBuilder::new(&path, BLOCK_SIZE_TARGET).map_err(EngineError::Build)?;
+        let mut builder = SsTableBuilder::new(&path, BLOCK_SIZE_TARGET)?;
         for (key, entry) in self.memtable.iter() {
-            builder.add(key, entry).map_err(EngineError::Build)?;
+            builder.add(key, entry)?;
         }
         let handle = self.finish_table(builder, file_number)?;
         let edit = VersionEdit {
             new_files: vec![handle.meta.clone()],
             ..Default::default()
         };
-        self.manifest
-            .append(edit, self.seq)
-            .map_err(EngineError::Manifest)?;
+        self.manifest.append(edit, self.seq)?;
         self.sstables.push(handle);
         self.memtable = MemTable::new();
         Ok(())
@@ -474,8 +495,8 @@ impl Engine {
         builder: SsTableBuilder,
         number: u64,
     ) -> Result<SsTableHandle, EngineError> {
-        let meta = builder.finish().map_err(EngineError::Build)?;
-        sync_dir(&self.dir).map_err(EngineError::Io)?;
+        let meta = builder.finish()?;
+        sync_dir(&self.dir)?;
         Self::open_table(&self.dir, FileMeta::new(number, 0, meta))
     }
 
@@ -525,9 +546,7 @@ impl Engine {
             new_files: output.iter().map(|h| h.meta.clone()).collect(),
             ..Default::default()
         };
-        self.manifest
-            .append(edit, self.seq)
-            .map_err(EngineError::Manifest)?;
+        self.manifest.append(edit, self.seq)?;
         let old = mem::replace(&mut self.sstables, output.into_iter().collect());
         Ok(self.remove_files(old))
     }
@@ -551,20 +570,18 @@ impl Engine {
         for record in self.merged_sstables() {
             // a read error stops the whole compaction. carrying on would write a table
             // missing every record after the bad block
-            let record = record.map_err(EngineError::Read)?;
+            let record = record?;
             if !gc.keep(&record) {
                 continue;
             }
             let builder = match builder.as_mut() {
                 Some(b) => b,
-                None => builder.insert(
-                    SsTableBuilder::new(&self.table_path(number), BLOCK_SIZE_TARGET)
-                        .map_err(EngineError::Build)?,
-                ),
+                None => builder.insert(SsTableBuilder::new(
+                    &self.table_path(number),
+                    BLOCK_SIZE_TARGET,
+                )?),
             };
-            builder
-                .add(&record.key, &record.entry)
-                .map_err(EngineError::Build)?;
+            builder.add(&record.key, &record.entry)?;
         }
         match builder {
             None => Ok(None),

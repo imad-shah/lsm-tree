@@ -79,6 +79,12 @@ impl From<codec::Truncated> for WriteBatchDecodeError {
     }
 }
 
+impl From<BatchHeaderError> for WriteBatchDecodeError {
+    fn from(value: BatchHeaderError) -> Self {
+        Self::InvalidHeader(value)
+    }
+}
+
 /// Errors from [`WriteBatch::encode`]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WriteBatchEncodeError {
@@ -90,6 +96,12 @@ pub(crate) enum WriteBatchEncodeError {
     KeyTooLarge { len: usize },
     /// A value longer than `u32::MAX` bytes
     ValueTooLarge { len: usize },
+}
+
+impl From<BatchHeaderError> for WriteBatchEncodeError {
+    fn from(value: BatchHeaderError) -> Self {
+        Self::InvalidHeader(value)
+    }
 }
 
 /// Why a header is invalid, shared by encode and decode
@@ -149,7 +161,7 @@ impl WriteBatch {
         let mut encoded = Vec::new();
         let n = u32::try_from(self.len())
             .map_err(|_| WriteBatchEncodeError::TooManyOperations { n: self.len() })?;
-        Self::validate_header(start_seq, n).map_err(WriteBatchEncodeError::InvalidHeader)?;
+        Self::validate_header(start_seq, n)?;
         encoded.extend_from_slice(&start_seq.to_le_bytes());
         encoded.extend_from_slice(&n.to_le_bytes());
 
@@ -198,7 +210,7 @@ impl WriteBatch {
         // validate the header
         let start_seq = codec::read_u64(&mut input)?;
         let n = codec::read_u32(&mut input)?;
-        Self::validate_header(start_seq, n).map_err(WriteBatchDecodeError::InvalidHeader)?;
+        Self::validate_header(start_seq, n)?;
 
         // loop reading records until the bytes run out
         while !input.is_empty() {

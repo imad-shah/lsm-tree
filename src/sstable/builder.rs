@@ -36,6 +36,18 @@ pub(crate) enum SsTableBuilderError {
     Empty,
 }
 
+impl From<io::Error> for SsTableBuilderError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<BlockError> for SsTableBuilderError {
+    fn from(value: BlockError) -> Self {
+        Self::Block(value)
+    }
+}
+
 /// Writes an SSTable one record at a time
 ///
 /// Records collect in a data block until it's full. Then the block is written to the
@@ -81,11 +93,7 @@ impl SsTableBuilder {
     /// Returns [`SsTableBuilderError::Io`] if the file can't be created, with kind
     /// `AlreadyExists` if a file is already at `path`
     pub(crate) fn new(path: &Path, block_size_target: usize) -> Result<Self, SsTableBuilderError> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(SsTableBuilderError::Io)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
 
         Ok(Self {
             file,
@@ -115,9 +123,7 @@ impl SsTableBuilder {
         if let Some(last_key) = &self.last_key {
             debug_assert!(key > last_key, "keys must be added in ascending order");
         }
-        self.data_block
-            .add(key, entry)
-            .map_err(SsTableBuilderError::Block)?;
+        self.data_block.add(key, entry)?;
         if self.smallest.is_none() {
             self.smallest = Some(key.clone());
         }
@@ -156,15 +162,13 @@ impl SsTableBuilder {
         // the metaindex has no records yet, so it's an empty block of just n and the
         // checksum (8 bytes). the bloom filter goes here later
         let metaindex_block = BlockBuilder::new();
-        let metaindex_bytes = metaindex_block
-            .finish()
-            .map_err(SsTableBuilderError::Block)?;
+        let metaindex_bytes = metaindex_block.finish()?;
         let metaindex_handle = self.append(&metaindex_bytes)?;
 
         // the index got a record every time a data block was cut, so it only needs
         // finishing and writing
         let index_block = std::mem::take(&mut self.index_block);
-        let index_bytes = index_block.finish().map_err(SsTableBuilderError::Block)?;
+        let index_bytes = index_block.finish()?;
         let index_handle = self.append(&index_bytes)?;
         let largest = self
             .last_key
@@ -178,7 +182,7 @@ impl SsTableBuilder {
         };
         self.append(&footer.encode())?;
 
-        self.file.sync_all().map_err(SsTableBuilderError::Io)?;
+        self.file.sync_all()?;
         Ok(SsTableMeta {
             smallest,
             largest,
@@ -210,15 +214,14 @@ impl SsTableBuilder {
     fn cut_data_block(&mut self) -> Result<(), SsTableBuilderError> {
         debug_assert!(!self.data_block.is_empty());
         let data_block = std::mem::take(&mut self.data_block);
-        let bytes = data_block.finish().map_err(SsTableBuilderError::Block)?;
+        let bytes = data_block.finish()?;
         let handle = self.append(&bytes)?;
         let last_key = self
             .last_key
             .as_ref()
             .expect("data block is not empty, so a key was added");
         self.index_block
-            .add(last_key, &Entry::Value(handle.encode().to_vec()))
-            .map_err(SsTableBuilderError::Block)?;
+            .add(last_key, &Entry::Value(handle.encode().to_vec()))?;
         Ok(())
     }
 
@@ -232,9 +235,7 @@ impl SsTableBuilder {
             offset: self.offset,
             size: bytes.len() as u64,
         };
-        self.file
-            .write_all(bytes)
-            .map_err(SsTableBuilderError::Io)?;
+        self.file.write_all(bytes)?;
         self.offset += handle.size;
         Ok(handle)
     }
