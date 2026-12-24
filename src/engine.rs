@@ -588,7 +588,7 @@ impl Engine {
     ///
     /// Returns [`EngineError::Wal`] if the WAL can't be created
     fn create_wal(&mut self) -> Result<Wal, EngineError> {
-        let number = self.manifest.take_file_number();
+        let number = self.manifest.take_file_number()?;
         Ok(Wal::create(&self.dir, number)?)
     }
 
@@ -749,7 +749,7 @@ impl Engine {
         if self.memtable.is_empty() {
             return Ok(FlushOutcome::default());
         }
-        let file_number = self.manifest.take_file_number();
+        let file_number = self.manifest.take_file_number()?;
         let path = self.table_path(file_number);
         let mut builder = SsTableBuilder::new(&path, BLOCK_SIZE_TARGET)?;
         for (key, entry) in self.memtable.iter() {
@@ -780,7 +780,7 @@ impl Engine {
     /// Returns [`EngineError::Wal`] if the new WAL can't be created
     fn rotate_for_flush(&mut self) -> Result<u64, EngineError> {
         match self.wal.as_mut() {
-            Some(wal) => wal.rotate(self.manifest.take_file_number())?,
+            Some(wal) => wal.rotate(self.manifest.take_file_number()?)?,
             None => self.wal = Some(self.create_wal()?),
         }
         Ok(self.wal.as_ref().expect("already set above").number())
@@ -853,7 +853,7 @@ impl Engine {
         if self.sstables.is_empty() {
             return Ok(CompactionOutcome::default());
         }
-        let file_number = self.manifest.take_file_number();
+        let file_number = self.manifest.take_file_number()?;
         // if this fails, self.sstables and the old files are left as they were
         let output = self.write_compacted(file_number, oldest_live)?;
         let edit = VersionEdit {
@@ -949,6 +949,45 @@ fn delete_all(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, io::Err
 /// it needs its own sync
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+/// Creates the folder `dir` and any missing folders above it, so that they all survive a crash
+///
+/// A folder's name is saved in its parent, so a new folder is only safe once its parent is
+/// synced. [`parent_dir`] finds the parent of each one
+///
+/// Example: `dir` is `apple/banana/cherry`, and none of the three exist yet:
+///
+/// ```text
+/// 1. create apple, apple/banana and apple/banana/cherry
+/// 2. sync apple/banana    saves the name cherry
+/// 3. sync apple           saves the name banana
+/// 4. sync .               saves the name apple (. is the working directory)
+/// ```
+fn create_dir_synced(dir: &Path) -> io::Result<()> {
+    // all of the missing folders, deepest first
+    // so apple/banana/cherry -> ["apple/banana/cherry", "apple/banana", "apple"] when none of them exist
+    // `ancestors` also gives back a "" at the end, which is an empty path that's skipped
+    let missing: Vec<_> = dir
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+        .collect();
+    fs::create_dir_all(dir)?;
+    for path in missing {
+        sync_dir(parent_dir(path))?;
+    }
+    Ok(())
+}
+
+/// The folder that holds `path`, which is the one to sync after creating `path`
+///
+/// [`Path::parent`] of a bananae name like `apple` is an empty path, and that can't be opened. So
+/// this gives back `.` instead, the working directory
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 /// Decides which versions survive [`Engine::compact_all`], following the rules in the
@@ -1954,6 +1993,44 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_manifest_snapshot_fails_open_and_loses_nothing() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.flush().unwrap();
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        drop(eng);
+        // the reopen leaves a manifest that only holds a snapshot
+        drop(reopen(&dir));
+        let manifest = current_manifest(&dir);
+        let good = fs::read(&manifest).unwrap();
+        let before = names_in(&dir);
+
+        for len in [0, 1, 10, good.len() - 1] {
+            fs::write(&manifest, &good[..len]).unwrap();
+            assert!(matches!(
+                Engine::open(dir.path()),
+                Err(EngineError::Manifest(ManifestError::MissingSnapshot))
+            ));
+            // table 3 and wal 4 are still there
+            assert_eq!(names_in(&dir), before);
+        }
+
+        // with the manifest repaired, both keys are back
+        fs::write(&manifest, &good).unwrap();
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+        assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
+        assert_eq!(eng.seq, 2);
+    }
+
+    #[test]
+    fn parent_dir_of_a_bare_name_is_the_working_directory() {
+        assert_eq!(parent_dir(Path::new("data")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("a/data")), Path::new("a"));
+        assert_eq!(parent_dir(Path::new("/data")), Path::new("/"));
+    }
+
+    #[test]
     fn a_missing_table_fails_open_and_deletes_nothing() {
         let (dir, mut eng) = open_engine();
         eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
@@ -2050,7 +2127,7 @@ mod tests {
         let (mut engine, outcome) = Engine::open(path).unwrap();
         assert!(outcome.cleanup_failures.is_empty());
         assert_eq!(engine.manifest.manifest_number(), 10);
-        assert_eq!(engine.manifest.take_file_number(), 11);
+        assert_eq!(engine.manifest.take_file_number().unwrap(), 11);
         assert_eq!(engine.manifest.log_number(), None);
         for name in ["000009.wal", "000002.wal"] {
             assert!(path.join(name).is_file());
@@ -2362,8 +2439,8 @@ mod tests {
     fn reopen_skips_wals_below_log_number_and_keeps_the_manifest_seq() {
         let dir = tempdir().unwrap();
         let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
-        let old = manifest.take_file_number();
-        let live = manifest.take_file_number();
+        let old = manifest.take_file_number().unwrap();
+        let live = manifest.take_file_number().unwrap();
         // garbage below log_number is never read
         fs::write(wal_path(&dir, old), [0xff; 64]).unwrap();
         let mut writer = LogWriter::create(&wal_path(&dir, live)).unwrap();
@@ -2391,7 +2468,7 @@ mod tests {
     fn reopen_with_an_empty_wal_keeps_the_manifest_seq() {
         let dir = tempdir().unwrap();
         let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
-        let number = manifest.take_file_number();
+        let number = manifest.take_file_number().unwrap();
         fs::write(wal_path(&dir, number), []).unwrap();
         let edit = VersionEdit {
             log_number: Some(number),
@@ -2462,7 +2539,7 @@ mod tests {
     fn a_wal_record_that_isnt_a_batch_fails_open() {
         let (dir, mut eng) = open_engine();
         eng.put(b"a".to_vec(), b"v".to_vec()).unwrap();
-        let next = eng.manifest.take_file_number();
+        let next = eng.manifest.take_file_number().unwrap();
         drop(eng);
         let mut writer = LogWriter::create(&wal_path(&dir, next)).unwrap();
         writer.add_record(&[0; 12]).unwrap();
@@ -2518,7 +2595,7 @@ mod tests {
         assert_eq!(names_in(&dir), before);
         assert_eq!(eng.wal.as_ref().unwrap().number(), current);
         assert_eq!(manifest_edits(&dir), edits);
-        assert_eq!(eng.manifest.take_file_number(), current + 1);
+        assert_eq!(eng.manifest.take_file_number().unwrap(), current + 1);
     }
 
     #[test]
@@ -2688,7 +2765,7 @@ mod tests {
         let (dir, mut eng) = open_engine();
         eng.put(b"key".to_vec(), b"value".to_vec()).unwrap();
         // a folder with a wal name makes remove_file fail
-        let blocked = wal_path(&dir, eng.manifest.take_file_number());
+        let blocked = wal_path(&dir, eng.manifest.take_file_number().unwrap());
         fs::create_dir(&blocked).unwrap();
         let outcome = eng.flush().unwrap();
         assert!(
@@ -2771,8 +2848,8 @@ mod tests {
     fn a_torn_tail_in_an_older_wal_does_not_stop_replay() {
         let dir = tempdir().unwrap();
         let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
-        let older = manifest.take_file_number();
-        let newer = manifest.take_file_number();
+        let older = manifest.take_file_number().unwrap();
+        let newer = manifest.take_file_number().unwrap();
         let mut kept = WriteBatch::new();
         kept.put(b"a".to_vec(), b"1".to_vec());
         let mut torn = WriteBatch::new();
