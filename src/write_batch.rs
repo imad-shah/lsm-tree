@@ -1,7 +1,7 @@
 //! A write batch is a list of puts and deletes encoded together as one unit
 //!
-//! The operations take consecutive sequence numbers in the order they were added, 
-//! so the header only stores the first one. 
+//! The operations take consecutive sequence numbers in the order they were added,
+//! so the header only stores the first one.
 //! The operation at index `i` gets `start_seq + i`.
 //!
 //! An encoded batch is a 12 byte header, then one record per op:

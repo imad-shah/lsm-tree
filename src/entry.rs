@@ -1,5 +1,5 @@
 //! What a key holds at one version,
-//! plus the kind bytes that mark it as a [`Value`](Entry::Value) 
+//! plus the kind bytes that mark it as a [`Value`](Entry::Value)
 //! or a [`Tombstone`](Entry::Tombstone)
 
 /// Kind byte for an [`Entry::Value`]
