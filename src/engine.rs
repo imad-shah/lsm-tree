@@ -11,6 +11,10 @@
 //! in the WAL. The first WAL is made on the first write, and its number goes into the manifest as
 //! `log_number`. Recovery replays every WAL with a number at or above `log_number`
 //!
+//! If a WAL write or sync fails, the engine stops taking changes until it's reopened. The
+//! disk just failed, so nothing more is written to it. Reopening rebuilds everything from
+//! what's really on disk
+//!
 //! [`Engine::flush`] writes the memtable out as a new SSTable, syncs it and the data folder,
 //! and opens it again. Then it moves new writes to a fresh WAL, and saves the table and the
 //! new `log_number` with [`Manifest::append`] as one edit. That append is the commit point.
@@ -132,6 +136,9 @@ pub(crate) struct Engine {
     manifest: Manifest,
     /// Write-Ahead Log. `None` until the first write after an open
     wal: Option<Wal>,
+    /// Why the engine stopped taking writes, once a WAL write or sync fails. `None` while it
+    /// runs normally
+    stopped: Option<io::ErrorKind>,
 }
 
 /// One table the engine reads from
@@ -163,6 +170,11 @@ pub(crate) enum EngineError {
     Wal(WalError),
     /// The batch would push the sequence number past the maximum
     SequenceOverflow,
+    /// An earlier WAL write failed, so the engine refuses changes until it's reopened
+    Stopped {
+        /// What the failed write ran into, like `StorageFull`
+        cause: io::ErrorKind,
+    },
     /// A table the manifest lists isn't in the data folder
     MissingTable {
         /// Which table
@@ -309,6 +321,7 @@ impl Engine {
             seq: manifest.last_seq(),
             manifest,
             wal: None,
+            stopped: None,
         };
         if let Some(log_number) = eng.manifest.log_number() {
             let wal_numbers = eng.find_wals()?;
@@ -472,12 +485,23 @@ impl Engine {
     /// So `Ok` means the whole batch survives a crash, and an error means none of it is
     /// visible. An empty batch does nothing
     ///
+    /// If the WAL write or sync fails, the engine stops. Every later write, flush, and
+    /// compaction returns [`EngineError::Stopped`] until it's reopened. Reads keep working
+    /// as normal during this state
+    ///
+    /// Note: If we get an error from a WAL write, the batch may or may not have reached
+    /// the disk. There is a case where all of its bytes can land even though the sync
+    /// still fails, which would mean the batch will resurrect on the next open
+    ///
     /// # Errors
     ///
+    /// - [`EngineError::Stopped`] if an earlier WAL write failed
     /// - [`EngineError::SequenceOverflow`] if the batch doesn't fit below the maximum seq
-    /// - [`EngineError::Wal`] if the WAL can't be created, written, or synced
+    /// - [`EngineError::Wal`] if the WAL can't be created, written, or synced. A failed write
+    ///   or sync also stops the engine
     /// - [`EngineError::Manifest`] if this is the first WAL and its number can't be saved
     pub(crate) fn write(&mut self, batch: WriteBatch) -> Result<(), EngineError> {
+        self.check_running()?;
         if batch.is_empty() {
             return Ok(());
         }
@@ -492,7 +516,12 @@ impl Engine {
 
         // sync this batch to the wal
         let wal = self.active_wal()?;
-        wal.append(&batch, start)?;
+        if let Err(e) = wal.append(&batch, start) {
+            if let WalError::Io(io_err) = &e {
+                self.stopped = Some(io_err.kind());
+            }
+            return Err(e.into());
+        }
 
         // give each memtable entry a unique sequence number
         // assuming there are multiple records in the batch
@@ -543,6 +572,14 @@ impl Engine {
             self.wal = Some(wal);
         }
         Ok(self.wal.as_mut().expect("already set above"))
+    }
+
+    /// Refuses the call once a WAL write has failed. Reopening the engine clears it
+    fn check_running(&self) -> Result<(), EngineError> {
+        match self.stopped {
+            Some(cause) => Err(EngineError::Stopped { cause }),
+            None => Ok(()),
+        }
     }
 
     /// Takes a fresh file number and creates a WAL with it
@@ -700,6 +737,7 @@ impl Engine {
     ///
     /// # Errors
     ///
+    /// - [`EngineError::Stopped`] if an earlier WAL write failed
     /// - [`EngineError::Build`] if the file can't be created or written, including when a
     ///   file is already where the new table goes
     /// - [`EngineError::Io`] if the data folder can't be synced
@@ -707,6 +745,7 @@ impl Engine {
     /// - [`EngineError::Wal`] if the new WAL can't be created
     /// - [`EngineError::Manifest`] if the edit can't be saved
     pub(crate) fn flush(&mut self) -> Result<FlushOutcome, EngineError> {
+        self.check_running()?;
         if self.memtable.is_empty() {
             return Ok(FlushOutcome::default());
         }
@@ -799,6 +838,7 @@ impl Engine {
     ///
     /// # Errors
     ///
+    /// - [`EngineError::Stopped`] if an earlier WAL write failed
     /// - [`EngineError::Read`] if an old table can't be read, or the new one can't be
     ///   opened again
     /// - [`EngineError::Build`] if the new table can't be written, including when a file
@@ -809,6 +849,7 @@ impl Engine {
         &mut self,
         oldest_live: SeqNum,
     ) -> Result<CompactionOutcome, EngineError> {
+        self.check_running()?;
         if self.sstables.is_empty() {
             return Ok(CompactionOutcome::default());
         }
@@ -988,6 +1029,20 @@ mod tests {
     /// Where table `file_number` lives in `dir`
     fn table(dir: &TempDir, file_number: u64) -> PathBuf {
         dir.path().join(table_name(file_number))
+    }
+
+    /// An engine whose WAL just failed. `a` is in a table, `b` is in the memtable
+    fn stopped_engine() -> (TempDir, Engine) {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"1".to_vec()).unwrap();
+        eng.flush().unwrap();
+        eng.put(b"b".to_vec(), b"2".to_vec()).unwrap();
+        eng.break_wal();
+        assert!(matches!(
+            eng.put(b"c".to_vec(), b"3".to_vec()),
+            Err(EngineError::Wal(WalError::Io(_)))
+        ));
+        (dir, eng)
     }
 
     /// Where WAL `file_number` lives in `dir`
@@ -2121,6 +2176,65 @@ mod tests {
         // read past eng.seq, so a half applied batch can't hide behind it
         assert_eq!(eng.get_at(b"a", u64::MAX).unwrap(), Some(b"old".to_vec()));
         assert_eq!(eng.get_at(b"b", u64::MAX).unwrap(), None);
+    }
+
+    #[test]
+    fn a_failed_wal_append_stops_changes_until_reopen() {
+        let (dir, mut eng) = stopped_engine();
+        let is_stopped = |e: EngineError| {
+            matches!(
+                e,
+                EngineError::Stopped {
+                    cause: ErrorKind::Other
+                }
+            )
+        };
+        assert!(is_stopped(
+            eng.put(b"d".to_vec(), b"4".to_vec()).unwrap_err()
+        ));
+        assert!(is_stopped(eng.remove(b"a").unwrap_err()));
+        assert!(is_stopped(eng.flush().unwrap_err()));
+        assert!(is_stopped(eng.compact_all(eng.seq).unwrap_err()));
+        assert_eq!(eng.seq, 2);
+        drop(eng);
+
+        let (mut eng, _) = reopen(&dir);
+        eng.put(b"d".to_vec(), b"4".to_vec()).unwrap();
+        eng.flush().unwrap();
+        assert_eq!(eng.get(b"d").unwrap(), Some(b"4".to_vec()));
+        assert_eq!(eng.seq, 3);
+    }
+
+    #[test]
+    fn reads_still_work_after_a_failed_wal_append() {
+        let (_dir, eng) = stopped_engine();
+        assert_eq!(eng.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(eng.get(b"b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(eng.get(b"c").unwrap(), None);
+        assert_eq!(scan_at(&eng, eng.seq), [kv(b"a", b"1"), kv(b"b", b"2")]);
+    }
+
+    #[test]
+    fn an_empty_batch_is_refused_after_a_failed_wal_append() {
+        let (_dir, mut eng) = stopped_engine();
+        assert!(matches!(
+            eng.write(WriteBatch::new()),
+            Err(EngineError::Stopped { .. })
+        ));
+    }
+
+    #[test]
+    fn writes_before_a_failed_wal_append_come_back_from_the_broken_wal() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"1".to_vec()).unwrap();
+        eng.break_wal();
+        assert!(eng.put(b"b".to_vec(), b"2".to_vec()).is_err());
+        drop(eng);
+
+        let (eng, _) = reopen(&dir);
+        assert!(eng.sstables.is_empty());
+        assert_eq!(eng.seq, 1);
+        assert_eq!(scan_at(&eng, 1), [kv(b"a", b"1")]);
     }
 
     #[test]
