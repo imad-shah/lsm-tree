@@ -81,7 +81,7 @@ pub(crate) enum ManifestError {
     Log(LogReaderError),
     /// A record read back fine but isn't a valid edit
     Decode(VersionEditDecodeError),
-    /// There are tables but no `CURRENT`
+    /// There are tables or WALs but no `CURRENT`
     MissingCurrent,
     /// `CURRENT` holds something other than a manifest name and a newline
     BadCurrent,
@@ -124,10 +124,10 @@ pub(crate) struct ManifestOpen {
 
 /// What [`Manifest::scan`] found in the data folder
 struct ScanResult {
-    /// Highest table or manifest number, `0` when there are none
+    /// Highest table, WAL, or manifest number, `0` when there are none
     highest: u64,
-    /// Whether there's at least one table
-    has_tables: bool,
+    /// Whether there's at least one table or WAL
+    has_data_files: bool,
 }
 
 impl Manifest {
@@ -161,7 +161,7 @@ impl Manifest {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // if there's no `CURRENT` but scan revealed tables,
                 // starting fresh would delete them, so throw an error
-                if scan.has_tables {
+                if scan.has_data_files {
                     return Err(ManifestError::MissingCurrent);
                 }
                 // if there's no `CURRENT` and no tables, this is a new folder
@@ -219,19 +219,19 @@ impl Manifest {
         Ok(None)
     }
 
-    /// Finds the highest file number in `dir`, and whether there are any tables
+    /// Finds the highest file number in `dir`, and whether there are any tables or WALs
     ///
     /// Files the engine didn't name are skipped
     fn scan(dir: &Path) -> Result<ScanResult, ManifestError> {
         let mut highest = 0;
-        let mut has_tables = false;
+        let mut has_data_files = false;
         for entry in fs::read_dir(dir)? {
             let Some(kind) = entry?.file_name().to_str().and_then(filenames::parse) else {
                 continue;
             };
             match kind {
-                FileKind::SsTable(n) => {
-                    has_tables = true;
+                FileKind::SsTable(n) | FileKind::Wal(n) => {
+                    has_data_files = true;
                     highest = highest.max(n);
                 }
                 FileKind::Manifest(n) => {
@@ -242,7 +242,7 @@ impl Manifest {
         }
         Ok(ScanResult {
             highest,
-            has_tables,
+            has_data_files,
         })
     }
 
@@ -1410,5 +1410,16 @@ mod tests {
         let reopened = Manifest::open(dir.path()).unwrap().manifest;
         assert_eq!(reopened.log_number(), Some(2));
         assert!(reopened.files().is_empty());
+    }
+
+    #[test]
+    fn unrelated_files_do_not_block_open_or_reserve_numbers() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        fs::write(path.join("42.wal"), b"unrelated").unwrap();
+        fs::write(path.join("000099.wal.bak"), b"backup").unwrap();
+        let mut manifest = Manifest::open(path).unwrap().manifest;
+        assert_eq!(manifest.manifest_number(), 1);
+        assert_eq!(manifest.take_file_number(), 2);
     }
 }

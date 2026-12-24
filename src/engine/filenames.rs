@@ -3,6 +3,7 @@
 //! ```text
 //! file        name                    example
 //! table       number + .sst           000007.sst
+//! wal         number + .wal           000008.wal
 //! manifest    MANIFEST- + number      MANIFEST-000003
 //! current     CURRENT                 CURRENT
 //! temp        CURRENT.tmp             CURRENT.tmp
@@ -31,11 +32,18 @@ pub(crate) enum FileKind {
     Current,
     /// The [`CURRENT_TEMP`] file, which a crash can leave behind
     CurrentTemp,
+    /// A WAL, with its file number
+    Wal(u64),
 }
 
 /// The file name for table `file_number`, like `000007.sst`
 pub(crate) fn table_name(file_number: u64) -> String {
     format!("{file_number:06}.sst")
+}
+
+/// The file name for WAL `file_number`, like `000007.wal`
+pub(crate) fn wal_name(file_number: u64) -> String {
+    format!("{file_number:06}.wal")
 }
 
 /// The file name for manifest `file_number`, like `MANIFEST-000003`
@@ -54,6 +62,10 @@ pub(crate) fn parse(name: &str) -> Option<FileKind> {
     if let Some(digits) = name.strip_suffix(".sst") {
         let n = digits.parse().ok()?;
         return (table_name(n) == name).then_some(FileKind::SsTable(n));
+    }
+    if let Some(digits) = name.strip_suffix(".wal") {
+        let n = digits.parse().ok()?;
+        return (wal_name(n) == name).then_some(FileKind::Wal(n));
     }
     if let Some(digits) = name.strip_prefix("MANIFEST-") {
         let n = digits.parse().ok()?;
@@ -125,6 +137,31 @@ mod tests {
             "current",
             // one more than u64::MAX
             "18446744073709551616.sst",
+        ] {
+            assert_eq!(parse(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn wal_names_round_trip_with_at_least_six_digits() {
+        assert_eq!(wal_name(7), "000007.wal");
+        assert_eq!(wal_name(1_000_000), "1000000.wal");
+        for n in [0, 7, 999_999, 1_000_000, u64::MAX] {
+            assert_eq!(parse(&wal_name(n)), Some(FileKind::Wal(n)));
+        }
+    }
+
+    #[test]
+    fn only_canonical_wal_names_are_recognized() {
+        for name in [
+            "7.wal",
+            "0000007.wal",
+            "+00007.wal",
+            ".wal",
+            "000007.WAL",
+            "000007.wal.bak",
+            "abc123.wal",
+            "18446744073709551616.wal",
         ] {
             assert_eq!(parse(name), None, "{name}");
         }

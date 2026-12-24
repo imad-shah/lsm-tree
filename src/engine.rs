@@ -308,6 +308,7 @@ impl Engine {
             let is_leftover = match kind {
                 FileKind::SsTable(n) => !live_file_numbers.contains(&n),
                 FileKind::Manifest(n) => n < self.manifest.manifest_number(),
+                FileKind::Wal(n) => self.manifest.log_number().is_some_and(|first| n < first),
                 FileKind::CurrentTemp => true,
                 FileKind::Current => false,
             };
