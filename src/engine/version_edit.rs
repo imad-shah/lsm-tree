@@ -14,6 +14,7 @@
 //! 2    last_seq          u64
 //! 3    deleted file      level u8, then file number u64
 //! 4    new file          a FileMeta
+//! 5    log_number        u64
 //! ```
 //!
 //! A field that didn't change is left out, and a list gets one field per item. That way an edit
@@ -53,6 +54,7 @@ const TAG_NEXT_FILE_NUMBER: u8 = 1;
 const TAG_LAST_SEQ: u8 = 2;
 const TAG_DELETED_FILE: u8 = 3;
 const TAG_NEW_FILE: u8 = 4;
+const TAG_LOG_NUMBER: u8 = 5;
 
 /// Errors from [`VersionEdit::decode`]
 #[derive(Debug, PartialEq, Eq)]
@@ -181,6 +183,8 @@ pub(crate) struct VersionEdit {
     pub(crate) next_file_number: Option<u64>,
     /// Highest seq handed out as of this edit
     pub(crate) last_seq: Option<SeqNum>,
+    /// Oldest WAL that recovery must replay
+    pub(crate) log_number: Option<u64>,
     /// Files this change removes
     pub(crate) deleted_files: Vec<DeletedFile>,
     /// Files this change makes live
@@ -190,18 +194,21 @@ pub(crate) struct VersionEdit {
 impl VersionEdit {
     /// Writes the edit as tagged fields
     ///
-    /// The fields go out in the order they're declared, so `next_file_number`, `last_seq`,
-    /// every deleted file, then every new file. [`VersionEdit::decode`] doesn't rely on that
-    /// order
+    /// The fields go out in this order: `next_file_number`, `last_seq`, `log_number`, every
+    /// deleted file, then every new file.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut v = Vec::new();
-        if let Some(n) = self.next_file_number {
+        if let Some(nfn) = self.next_file_number {
             v.push(TAG_NEXT_FILE_NUMBER);
-            v.extend_from_slice(&n.to_le_bytes());
+            v.extend_from_slice(&nfn.to_le_bytes());
         }
-        if let Some(s) = self.last_seq {
+        if let Some(seq) = self.last_seq {
             v.push(TAG_LAST_SEQ);
-            v.extend_from_slice(&s.to_le_bytes());
+            v.extend_from_slice(&seq.to_le_bytes());
+        }
+        if let Some(log) = self.log_number {
+            v.push(TAG_LOG_NUMBER);
+            v.extend_from_slice(&log.to_le_bytes());
         }
         for deleted_file in &self.deleted_files {
             v.push(TAG_DELETED_FILE);
@@ -238,6 +245,7 @@ impl VersionEdit {
                     file_number: codec::read_u64(&mut input)?,
                 }),
                 TAG_NEW_FILE => ve.new_files.push(FileMeta::decode_from(&mut input)?),
+                TAG_LOG_NUMBER => ve.log_number = Some(codec::read_u64(&mut input)?),
                 _ => return Err(VersionEditDecodeError::UnknownTag(tag)),
             }
         }
@@ -278,6 +286,7 @@ mod tests {
                 min_seq: 6,
                 max_seq: 8,
             }],
+            log_number: None,
         }
     }
 
@@ -332,6 +341,7 @@ mod tests {
                 },
             ],
             new_files: vec![],
+            log_number: None,
         };
         let mut expected = Vec::new();
         expected.extend_from_slice(&[1, 6, 0, 0, 0, 0, 0, 0, 0]); // next_file_number = 6
@@ -370,6 +380,7 @@ mod tests {
                     max_seq: 5,
                 },
             ],
+            log_number: None,
         };
         let bytes = edit.encode();
 
@@ -426,6 +437,7 @@ mod tests {
                 min_seq: 0,
                 max_seq: u64::MAX,
             }],
+            log_number: None,
         };
 
         assert_eq!(VersionEdit::decode(&edit.encode()), Ok(edit));
@@ -487,8 +499,8 @@ mod tests {
             Err(VersionEditDecodeError::UnknownTag(0))
         );
         assert_eq!(
-            VersionEdit::decode(&[5, 0, 0, 0, 0, 0, 0, 0, 0]),
-            Err(VersionEditDecodeError::UnknownTag(5))
+            VersionEdit::decode(&[6, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(VersionEditDecodeError::UnknownTag(6))
         );
     }
 
@@ -567,5 +579,70 @@ mod tests {
         };
 
         assert_eq!(FileMeta::new(5, 0, meta), flush_of_5().new_files[0]);
+    }
+    #[test]
+    fn flush_edit_holds_the_table_and_log_number_together() {
+        let edit = VersionEdit {
+            next_file_number: Some(7),
+            log_number: Some(6),
+            ..flush_of_5()
+        };
+
+        let recovered = VersionEdit::decode(&edit.encode()).unwrap();
+
+        assert_eq!(recovered.new_files[0].file_number, 5);
+        assert_eq!(recovered.log_number, Some(6));
+        assert_eq!(recovered, edit);
+    }
+
+    #[test]
+    fn log_number_is_tag_five_and_eight_little_endian_bytes() {
+        let edit = VersionEdit {
+            log_number: Some(0x0102_0304_0506_0708),
+            ..Default::default()
+        };
+        let expected = [5, 8, 7, 6, 5, 4, 3, 2, 1];
+        assert_eq!(edit.encode(), expected);
+        assert_eq!(VersionEdit::decode(&expected).unwrap(), edit);
+    }
+
+    #[test]
+    fn legacy_edit_omits_log_number_and_round_trips_unchanged() {
+        let bytes = [1, 6, 0, 0, 0, 0, 0, 0, 0, 2, 8, 0, 0, 0, 0, 0, 0, 0];
+        let edit = VersionEdit::decode(&bytes).unwrap();
+        assert_eq!(edit.log_number, None);
+        assert_eq!(edit.next_file_number, Some(6));
+        assert_eq!(edit.last_seq, Some(8));
+        assert_eq!(edit.encode(), bytes);
+    }
+
+    #[test]
+    fn log_number_can_appear_around_other_fields_and_last_one_wins() {
+        let mut bytes = vec![5, 2, 0, 0, 0, 0, 0, 0, 0];
+        bytes.extend(one_of_each().encode());
+        bytes.extend_from_slice(&[5, 4, 0, 0, 0, 0, 0, 0, 0]);
+        let expected = VersionEdit {
+            log_number: Some(4),
+            ..one_of_each()
+        };
+        assert_eq!(VersionEdit::decode(&bytes).unwrap(), expected);
+        assert_eq!(VersionEdit::decode(&expected.encode()).unwrap(), expected);
+    }
+
+    #[test]
+    fn incomplete_log_number_rejects_the_whole_edit() {
+        let mut bytes = flush_of_5().encode();
+        bytes.push(5);
+        for remaining in 0..8 {
+            assert_eq!(
+                VersionEdit::decode(&bytes),
+                Err(VersionEditDecodeError::Truncated {
+                    needed: 8,
+                    remaining
+                }),
+                "partial log number with {remaining} bytes"
+            );
+            bytes.push(0);
+        }
     }
 }

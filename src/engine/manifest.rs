@@ -6,6 +6,10 @@
 //! number is never handed out twice, even across restarts, so a new table can never land on
 //! top of an old file
 //!
+//! Once the engine has a WAL, the manifest also saves `log_number`, the oldest WAL recovery
+//! has to replay. A flush moves it forward in the same edit that adds its table, so the
+//! table and the WALs it replaces are never both read, and never both skipped
+//!
 //! Every flush or compaction saves its change with [`Manifest::append`] as one
 //! [`VersionEdit`]. Once `append` returns `Ok`, the change survives a crash. The manifest file
 //! is a log of these edits, and [`Manifest::open`] replays them from the start to get the live
@@ -264,6 +268,11 @@ impl Manifest {
         self.manifest_number
     }
 
+    /// The oldest WAL that recovery has to replay. `None` until the first WAL is saved
+    pub(crate) fn log_number(&self) -> Option<u64> {
+        self.state.log_number
+    }
+
     /// Saves one flush or compaction for good
     ///
     /// Only fill in the edit's `deleted_files` and `new_files`. `append` sets its
@@ -362,6 +371,8 @@ struct LiveState {
     next_file_number: u64,
     /// The last seq handed out
     last_seq: SeqNum,
+    /// Oldest WAL that recovery must replay
+    log_number: Option<u64>,
 }
 
 impl LiveState {
@@ -371,6 +382,7 @@ impl LiveState {
             files: Vec::new(),
             next_file_number: 1,
             last_seq: 0,
+            log_number: None,
         }
     }
 
@@ -393,6 +405,9 @@ impl LiveState {
         if let Some(last_seq) = edit.last_seq {
             self.last_seq = last_seq;
         }
+        if let Some(log) = edit.log_number {
+            self.log_number = Some(log);
+        }
         self.files.retain(|file| {
             !edit.deleted_files.iter().any(|deleted| {
                 deleted.level == file.level && deleted.file_number == file.file_number
@@ -408,6 +423,7 @@ impl LiveState {
             last_seq: Some(self.last_seq),
             new_files: self.files.clone(),
             deleted_files: Vec::new(),
+            log_number: self.log_number,
         }
     }
 }
@@ -1268,5 +1284,131 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(state.files, [moved]);
+    }
+
+    #[test]
+    fn flush_log_number_survives_replay_and_a_second_open() {
+        let dir = tempdir().unwrap();
+        let mut manifest = manifest_at_first_wal(dir.path());
+        let flush = flush_to_next_wal(&mut manifest);
+        manifest.append(flush, 8).unwrap();
+        assert_eq!(manifest.files(), [table(3)]);
+        assert_eq!(manifest.log_number(), Some(4));
+        drop(manifest);
+
+        // the first open replays the edits, the second reads the snapshot it wrote
+        for _ in 0..2 {
+            let reopened = Manifest::open(dir.path()).unwrap();
+            assert_eq!(reopened.torn_tail, None);
+            assert_eq!(reopened.manifest.files(), [table(3)]);
+            assert_eq!(reopened.manifest.log_number(), Some(4));
+        }
+    }
+
+    /// A manifest that has saved WAL 2 as its `log_number`
+    fn manifest_at_first_wal(dir: &Path) -> Manifest {
+        let mut manifest = Manifest::open(dir).unwrap().manifest;
+        let wal = manifest.take_file_number();
+        assert_eq!(wal, 2);
+        let edit = VersionEdit {
+            log_number: Some(wal),
+            ..Default::default()
+        };
+        manifest.append(edit, 0).unwrap();
+        assert_eq!(manifest.log_number(), Some(2));
+        manifest
+    }
+
+    /// A flush edit that adds the next table and moves `log_number` to the WAL after it
+    fn flush_to_next_wal(manifest: &mut Manifest) -> VersionEdit {
+        let file = manifest.take_file_number();
+        let wal = manifest.take_file_number();
+        VersionEdit {
+            log_number: Some(wal),
+            ..add(vec![table(file)])
+        }
+    }
+
+    #[test]
+    fn manifest_without_a_wal_keeps_log_number_unset() {
+        let dir = tempdir().unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap().manifest;
+        assert_eq!(manifest.log_number(), None);
+        let file = manifest.take_file_number();
+        manifest.append(add(vec![table(file)]), 8).unwrap();
+        drop(manifest);
+
+        let reopened = Manifest::open(dir.path()).unwrap().manifest;
+        assert_eq!(reopened.files(), [table(file)]);
+        assert_eq!(reopened.log_number(), None);
+        let current = read_current(dir.path());
+        let edits = edits_on_disk(dir.path(), current.trim_end());
+        assert_eq!(edits[0].log_number, None);
+    }
+
+    #[test]
+    fn compaction_preserves_the_previous_log_number() {
+        let dir = tempdir().unwrap();
+        let mut manifest = manifest_at_first_wal(dir.path());
+        let flush = flush_to_next_wal(&mut manifest);
+        manifest.append(flush, 8).unwrap();
+
+        let output = manifest.take_file_number();
+        let compact = VersionEdit {
+            deleted_files: vec![DeletedFile {
+                level: 0,
+                file_number: 3,
+            }],
+            ..add(vec![table(output)])
+        };
+        manifest.append(compact, 8).unwrap();
+        assert_eq!(manifest.log_number(), Some(4));
+        drop(manifest);
+
+        let reopened = Manifest::open(dir.path()).unwrap().manifest;
+        assert_eq!(reopened.files(), [table(output)]);
+        assert_eq!(reopened.log_number(), Some(4));
+    }
+
+    #[test]
+    fn torn_flush_loses_both_the_table_and_the_log_number() {
+        let dir = tempdir().unwrap();
+        let mut manifest = manifest_at_first_wal(dir.path());
+        let path = dir.path().join(read_current(dir.path()).trim_end());
+        let start = fs::metadata(&path).unwrap().len();
+        let flush = flush_to_next_wal(&mut manifest);
+        manifest.append(flush, 8).unwrap();
+        drop(manifest);
+
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        drop(file);
+
+        let reopened = Manifest::open(dir.path()).unwrap();
+        assert_eq!(reopened.torn_tail, Some(start));
+        assert!(reopened.manifest.files().is_empty());
+        assert_eq!(reopened.manifest.log_number(), Some(2));
+        assert_eq!(reopened.manifest.last_seq(), 0);
+    }
+
+    #[test]
+    fn failed_flush_keeps_the_old_log_number_after_the_manifest_rolls() {
+        let dir = tempdir().unwrap();
+        let mut manifest = manifest_at_first_wal(dir.path());
+        let flush = flush_to_next_wal(&mut manifest);
+        manifest.break_log();
+        assert!(matches!(
+            manifest.append(flush, 8),
+            Err(ManifestError::Io(_))
+        ));
+        assert_eq!(manifest.log_number(), Some(2));
+        assert!(manifest.files().is_empty());
+
+        // the next append starts a new manifest from the last saved state
+        manifest.append(VersionEdit::default(), 0).unwrap();
+        drop(manifest);
+        let reopened = Manifest::open(dir.path()).unwrap().manifest;
+        assert_eq!(reopened.log_number(), Some(2));
+        assert!(reopened.files().is_empty());
     }
 }
