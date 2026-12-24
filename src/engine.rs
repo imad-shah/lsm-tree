@@ -31,6 +31,11 @@
 //! or a crash. It opens every table the manifest lists, picks the seq counter up where the
 //! manifest left it, replays the WALs into the memtable, and deletes the leftovers.
 //!
+//! Replay also checks that no seqs are skipped between batches. A gap means a WAL is missing
+//! or damaged, so the open fails and nothing gets deleted
+//!
+//! This can't catch a missing newest WAL, since there's no later batch to show the gap
+//!
 //! Example: a flush wrote table 5 and switched to WAL 6,
 //! then a crash hit before its edit was saved. The manifest still says `log_number` 4.
 //! The next open finds:
@@ -203,6 +208,15 @@ pub(crate) enum EngineError {
         /// What the log reader found
         source: LogReaderError,
     },
+    /// A batch doesn't start right after the one before it, so writes are missing
+    WalGap {
+        /// The WAL holding the batch after the gap
+        file_number: u64,
+        /// The last seq before the gap
+        after: SeqNum,
+        /// The seq the batch starts at
+        got: SeqNum,
+    },
     /// A WAL record passed its checksum but isn't a valid batch
     WalDecode {
         /// Which WAL
@@ -244,14 +258,28 @@ impl From<SsTableReaderError> for EngineError {
 
 /// What [`Engine::open`] reports along with the engine
 ///
-/// Neither of these stops the engine from opening
+/// None of these stop the engine from opening
 #[derive(Debug)]
 pub(crate) struct OpenOutcome {
     /// Where the old manifest's last edit was cut off by a crash, if it was. See
     /// [`ManifestOpen::torn_tail`]
     torn_manifest_tail: Option<u64>,
+    /// Every replayed WAL whose last batch was cut off, oldest first
+    ///
+    /// The same WAL shows up on every open until a flush deletes it
+    torn_wals: Vec<TornWal>,
     /// Leftover files that couldn't be deleted, each with the error from deleting it
     cleanup_failures: Vec<(PathBuf, io::Error)>,
+}
+
+/// A WAL whose last batch was cut off by a crash and dropped. The write never returned `Ok`,
+/// so no caller was told it was saved
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TornWal {
+    /// Which WAL
+    file_number: u64,
+    /// Where the cut batch starts in the file
+    offset: u64,
 }
 
 /// What [`Engine::compact_all`] reports once the new table is in place
@@ -283,7 +311,8 @@ impl Engine {
     ///
     /// Next, every WAL from the manifest's `log_number` up is replayed into the memtable,
     /// oldest first, with [`Engine::replay_wal`]. The seq counter moves up past every replayed
-    /// batch. With no `log_number` nothing was ever written, so there's nothing to replay
+    /// batch. With no `log_number` nothing was ever written, so there's nothing to replay. A WAL
+    /// whose last batch was cut off is listed in [`OpenOutcome::torn_wals`]
     ///
     /// Then the leftovers are deleted: tables the manifest doesn't list, WALs below
     /// `log_number`, and every manifest older than the new one. Files the engine didn't name
@@ -296,11 +325,12 @@ impl Engine {
     /// - [`EngineError::MissingTable`] if a live table isn't in the folder
     /// - [`EngineError::WrongTableSize`] if a live table isn't the size the manifest saved
     /// - [`EngineError::Io`] if a live table's size can't be checked, or the WALs can't be
-    ///   listed
+    ///   listed or synced
     /// - [`EngineError::Read`] if a live table can't be opened
     /// - [`EngineError::MissingWal`] if the WAL at `log_number` isn't in the folder
     /// - [`EngineError::WalRead`] or [`EngineError::WalDecode`] if a WAL can't be read or is
     ///   damaged
+    /// - [`EngineError::WalGap`] if seqs are missing between two batches
     ///
     /// When a table or a WAL fails to open, nothing gets deleted
     pub(crate) fn open(dir: &Path) -> Result<(Self, OpenOutcome), EngineError> {
@@ -323,6 +353,8 @@ impl Engine {
             wal: None,
             stopped: None,
         };
+        let mut torn_wals = Vec::new();
+        let mut prev = None;
         if let Some(log_number) = eng.manifest.log_number() {
             let wal_numbers = eng.find_wals()?;
             let idx =
@@ -331,14 +363,20 @@ impl Engine {
                     .map_err(|_| EngineError::MissingWal {
                         file_number: log_number,
                     })?;
-            for &wal in &wal_numbers[idx..] {
-                eng.replay_wal(wal)?;
+            for &file_number in &wal_numbers[idx..] {
+                if let Some(offset) = eng.replay_wal(file_number, &mut prev)? {
+                    torn_wals.push(TornWal {
+                        file_number,
+                        offset,
+                    });
+                }
             }
         }
 
         let cleanup_failures = eng.cleanup_old_files();
         let outcome = OpenOutcome {
             torn_manifest_tail: torn_tail,
+            torn_wals,
             cleanup_failures,
         };
         Ok((eng, outcome))
@@ -366,24 +404,36 @@ impl Engine {
     /// Applies every batch from a specific WAL to the memtable, and moves the seq counter
     /// up to the last seq it saw
     ///
-    /// A torn tail ends the replay quietly. It's a batch a crash cut off, and its write never
-    /// returned `Ok`, so dropping it loses nothing
+    /// A torn tail ends the replay, and its offset is returned. It's a batch a crash cut off,
+    /// and its write never returned `Ok`, so dropping it loses nothing
+    ///
+    /// `prev` is the last seq of the batch replayed before this one, and carries over from one
+    /// WAL to the next. It's `None` until the first batch
     ///
     /// # Errors
     ///
+    /// - [`EngineError::Io`] if the file can't be synced
     /// - [`EngineError::WalRead`] if the file can't be opened, or a record before the end is
     ///   damaged
     /// - [`EngineError::WalDecode`] if a record isn't a valid batch
-    fn replay_wal(&mut self, file_number: u64) -> Result<(), EngineError> {
+    /// - [`EngineError::WalGap`] if a batch doesn't start right after the one before it
+    fn replay_wal(
+        &mut self,
+        file_number: u64,
+        prev: &mut Option<SeqNum>,
+    ) -> Result<Option<u64>, EngineError> {
         let wal_file = self.dir.join(wal_name(file_number));
         let reader = LogReader::open(&wal_file).map_err(|e| EngineError::WalRead {
             file_number,
             source: LogReaderError::Io(e),
         })?;
+        // a batch can still be only in the os cache here. if a power loss dropped it later on,
+        // the writes after it would look like they follow a gap
+        File::open(&wal_file)?.sync_all()?;
         for record in reader {
             let bytes = match record {
                 Ok(bytes) => bytes,
-                Err(LogReaderError::TornTail { .. }) => break,
+                Err(LogReaderError::TornTail { offset }) => return Ok(Some(offset)),
                 Err(source) => {
                     return Err(EngineError::WalRead {
                         file_number,
@@ -396,10 +446,24 @@ impl Engine {
                     file_number,
                     source,
                 })?;
+            let before = start - 1;
+            let gap = match *prev {
+                Some(prev) => before != prev,
+                // the first batch can start lower, since a compaction also saves the seq
+                None => before > self.seq,
+            };
+            if gap {
+                return Err(EngineError::WalGap {
+                    file_number,
+                    after: prev.unwrap_or(self.seq),
+                    got: start,
+                });
+            }
             let last = self.apply_batch(batch, start);
+            *prev = Some(last);
             self.seq = self.seq.max(last);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Opens the table `meta` describes, once its size on disk matches `meta`
@@ -2407,7 +2471,9 @@ mod tests {
     fn reopen_drops_a_torn_batch_and_later_writes_still_land() {
         let (dir, mut eng) = open_engine();
         eng.put(b"a".to_vec(), b"safe".to_vec()).unwrap();
-        let path = wal_path(&dir, eng.manifest.log_number().unwrap());
+        let first_wal = eng.manifest.log_number().unwrap();
+        let path = wal_path(&dir, first_wal);
+        let torn_start = fs::metadata(&path).unwrap().len();
         let mut batch = WriteBatch::new();
         batch.remove(b"a".to_vec());
         batch.put(b"b".to_vec(), vec![9; 70_000]);
@@ -2423,16 +2489,26 @@ mod tests {
             .set_len(len - 1)
             .unwrap();
 
-        let (mut eng, _) = reopen(&dir);
+        let torn_wal = TornWal {
+            file_number: first_wal,
+            offset: torn_start,
+        };
+        let (mut eng, outcome) = reopen(&dir);
+        assert_eq!(outcome.torn_wals, [torn_wal]);
         assert_eq!(eng.seq, 1);
         assert_eq!(eng.get_at(b"a", u64::MAX).unwrap(), Some(b"safe".to_vec()));
         assert_eq!(eng.get_at(b"b", u64::MAX).unwrap(), None);
         eng.put(b"c".to_vec(), b"later".to_vec()).unwrap();
         drop(eng);
 
-        let (eng, _) = reopen(&dir);
+        let (mut eng, outcome) = reopen(&dir);
         assert_eq!(eng.seq, 2);
         assert_eq!(scan_at(&eng, 2), [kv(b"a", b"safe"), kv(b"c", b"later")]);
+        // the torn wal is still there, so it's reported again until a flush deletes it
+        assert_eq!(outcome.torn_wals.len(), 1);
+        eng.flush().unwrap();
+        drop(eng);
+        assert_eq!(reopen(&dir).1.torn_wals, []);
     }
 
     #[test]
@@ -2497,6 +2573,98 @@ mod tests {
             Err(EngineError::MissingWal { file_number }) if file_number == first
         ));
         assert!(newer.exists());
+    }
+
+    /// A folder with WALs 2, 4 and 6, each holding one put, at seqs 1, 2 and 3
+    fn three_wals() -> TempDir {
+        let dir = tempdir().unwrap();
+        for key in [b"a", b"b", b"c"] {
+            let (mut eng, _) = reopen(&dir);
+            eng.put(key.to_vec(), b"v".to_vec()).unwrap();
+        }
+        assert_eq!(wal_numbers(&dir), [2, 4, 6]);
+        dir
+    }
+
+    /// Checks that open fails with this gap, and only adds its new manifest to the folder
+    fn assert_wal_gap(dir: &TempDir, file_number: u64, after: SeqNum, got: SeqNum) {
+        let before = names_in(dir);
+        let err = Engine::open(dir.path()).err();
+        assert!(
+            matches!(
+                err,
+                Some(EngineError::WalGap { file_number: f, after: a, got: g })
+                    if (f, a, g) == (file_number, after, got)
+            ),
+            "got {err:?}"
+        );
+        let after_open = names_in(dir);
+        assert!(before.iter().all(|name| after_open.contains(name)));
+        assert_eq!(after_open.len(), before.len() + 1);
+    }
+
+    #[test]
+    fn a_missing_wal_between_two_others_fails_open_and_deletes_nothing() {
+        let dir = three_wals();
+        let missing = fs::read(wal_path(&dir, 4)).unwrap();
+        fs::remove_file(wal_path(&dir, 4)).unwrap();
+        assert_wal_gap(&dir, 6, 1, 3);
+
+        // with the wal back, every write is too
+        fs::write(wal_path(&dir, 4), missing).unwrap();
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.seq, 3);
+        assert_eq!(scan_at(&eng, 3).len(), 3);
+    }
+
+    #[test]
+    fn a_saved_batch_cut_off_in_an_older_wal_fails_open() {
+        let dir = three_wals();
+        let path = wal_path(&dir, 4);
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert_wal_gap(&dir, 6, 1, 3);
+    }
+
+    #[test]
+    fn a_gap_before_the_first_batch_fails_open() {
+        let dir = three_wals();
+        // wal 2 is still there, but its only batch is gone
+        fs::write(wal_path(&dir, 2), []).unwrap();
+        assert_wal_gap(&dir, 4, 0, 2);
+    }
+
+    #[test]
+    fn a_missing_wal_is_caught_even_after_a_compaction_saved_a_later_seq() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"a".to_vec(), b"v".to_vec()).unwrap(); // seq 1
+        eng.flush().unwrap();
+        eng.put(b"b".to_vec(), b"v".to_vec()).unwrap(); // seq 2
+        drop(eng);
+        let (mut eng, _) = reopen(&dir);
+        eng.put(b"c".to_vec(), b"v".to_vec()).unwrap(); // seq 3
+        let missing = eng.wal.as_ref().unwrap().number();
+        eng.compact_all(0).unwrap();
+        assert_eq!(eng.manifest.last_seq(), 3);
+        drop(eng);
+        let (mut eng, _) = reopen(&dir);
+        eng.put(b"d".to_vec(), b"v".to_vec()).unwrap(); // seq 4
+        let newest = eng.wal.as_ref().unwrap().number();
+        drop(eng);
+
+        // nothing is missing yet, so the seqs the compaction saved don't look like a gap
+        drop(reopen(&dir));
+        fs::remove_file(wal_path(&dir, missing)).unwrap();
+        assert_wal_gap(&dir, newest, 2, 4);
+    }
+
+    #[test]
+    fn a_missing_newest_wal_is_not_noticed() {
+        let dir = three_wals();
+        fs::remove_file(wal_path(&dir, 6)).unwrap();
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.seq, 2);
+        assert_eq!(scan_at(&eng, 2).len(), 2);
     }
 
     #[test]
@@ -2859,6 +3027,7 @@ mod tests {
 
         let mut writer = LogWriter::create(&wal_path(&dir, older)).unwrap();
         writer.add_record(&kept.encode(1).unwrap()).unwrap();
+        let torn_start = fs::metadata(wal_path(&dir, older)).unwrap().len();
         writer.add_record(&torn.encode(2).unwrap()).unwrap();
         writer.sync().unwrap();
         drop(writer);
@@ -2880,7 +3049,15 @@ mod tests {
         manifest.append(edit, 0).unwrap();
         drop(manifest);
 
-        let (eng, _) = reopen(&dir);
+        let (eng, outcome) = reopen(&dir);
+        // only the older wal is torn
+        assert_eq!(
+            outcome.torn_wals,
+            [TornWal {
+                file_number: older,
+                offset: torn_start
+            }]
+        );
         assert_eq!(eng.seq, 2);
         assert_eq!(scan_at(&eng, 2), [kv(b"a", b"1"), kv(b"c", b"3")]);
         assert_eq!(eng.get(b"b").unwrap(), None);
