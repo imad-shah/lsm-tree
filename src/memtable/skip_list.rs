@@ -29,8 +29,9 @@
 //! is past the target again and drop. On level 0, we move to apple@6, see apple@3
 //! is past the target, and return it.
 //! ```
-//
-//! Nodes live in a `Vec` in the order they were added, and links are indexes into it.
+//!
+//! Nodes live in a `Vec` in the order they were added, and links are indexes into it. The
+//! links of every node share a second `Vec`.
 
 use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
@@ -50,9 +51,8 @@ struct Node {
     key: InternalKey,
     /// The value or tombstone
     entry: Entry,
-    /// A list of all of the next nodes across each level this node is present,
-    /// starting at level 0
-    next: Box<[Link]>,
+    /// Where this node's links start in [`SkipList::links`], with level 0 first
+    links_start_idx: usize,
 }
 
 /// A sorted map from [`InternalKey`] to [`Entry`]
@@ -60,6 +60,8 @@ struct Node {
 pub(crate) struct SkipList {
     /// Every node, in the order they were added
     nodes: Vec<Node>,
+    /// The links of every node, one node after another
+    links: Vec<Link>,
     /// The first node on each level
     head: [Link; MAX_HEIGHT],
     /// State for [`next_random`](Self::next_random)
@@ -101,7 +103,7 @@ impl SkipList {
     /// where a `current` of `None` means the head
     fn successor(&self, current: Link, level: usize) -> Link {
         match current {
-            Some(i) => self.nodes[i].next[level],
+            Some(i) => self.links[self.nodes[i].links_start_idx + level],
             None => self.head[level],
         }
     }
@@ -117,7 +119,7 @@ impl SkipList {
     fn set_successor(&mut self, current: Link, level: usize, to: Link) {
         match current {
             Some(i) => {
-                self.nodes[i].next[level] = to;
+                self.links[self.nodes[i].links_start_idx + level] = to;
             }
             None => self.head[level] = to,
         }
@@ -154,15 +156,15 @@ impl SkipList {
             self.nodes[i].entry = entry;
             return;
         }
-        // copy the old links and hand them to the `next_node`
-        let mut next: Vec<Link> = Vec::with_capacity(height);
+        // copy the old links onto the end of `links`, where the new node's links start
+        let new_node_links_start = self.links.len();
         for (level, &before) in path.iter().enumerate().take(height) {
-            next.push(self.successor(before, level));
+            self.links.push(self.successor(before, level));
         }
         let next_node = Node {
             key,
             entry,
-            next: next.into_boxed_slice(),
+            links_start_idx: new_node_links_start,
         };
         // update all the previous nodes to point to the `next_node`
         let new_node_index = self.nodes.len();
@@ -226,31 +228,45 @@ mod tests {
 
     /// The list from the mod docs linked by hand so searches don't depend on inserts
     fn mod_example() -> SkipList {
-        let node = |key, entry, next: &[Link]| Node {
+        let node = |key, entry, links_start_idx| Node {
             key,
             entry,
-            next: next.into(),
+            links_start_idx,
         };
         let mut head = [None; MAX_HEIGHT];
         head[..3].copy_from_slice(&[Some(APPLE_9), Some(APPLE_9), Some(APPLE_3)]);
         SkipList {
             nodes: vec![
-                node(ikey(b"banana", 1), val(b"yellow"), &[None]),
-                node(
-                    ikey(b"apple", 9),
-                    val(b"red"),
-                    &[Some(APPLE_6), Some(APPLE_3)],
-                ),
-                node(
-                    ikey(b"apple", 3),
-                    val(b"green"),
-                    &[Some(BANANA_1), None, None],
-                ),
-                node(ikey(b"apple", 6), Entry::Tombstone, &[Some(APPLE_3)]),
+                node(ikey(b"banana", 1), val(b"yellow"), 0),
+                node(ikey(b"apple", 9), val(b"red"), 1),
+                node(ikey(b"apple", 3), val(b"green"), 3),
+                node(ikey(b"apple", 6), Entry::Tombstone, 6),
+            ],
+            links: vec![
+                // banana@1
+                None,
+                // apple@9
+                Some(APPLE_6),
+                Some(APPLE_3),
+                // apple@3
+                Some(BANANA_1),
+                None,
+                None,
+                // apple@6
+                Some(APPLE_3),
             ],
             head,
             rng: 0,
         }
+    }
+
+    /// The links of node `i`, one per level it's on
+    fn links_of(list: &SkipList, i: usize) -> &[Link] {
+        let end = match list.nodes.get(i + 1) {
+            Some(after) => after.links_start_idx,
+            None => list.links.len(),
+        };
+        &list.links[list.nodes[i].links_start_idx..end]
     }
 
     /// The nodes on `level` in link order
@@ -260,7 +276,7 @@ mod tests {
         while let Some(i) = current {
             assert!(found.len() < list.nodes.len(), "level {level} has a loop");
             found.push(i);
-            current = list.nodes[i].next[level];
+            current = links_of(list, i)[level];
         }
         found
     }
@@ -278,7 +294,7 @@ mod tests {
             let want: Vec<_> = base
                 .iter()
                 .copied()
-                .filter(|&i| list.nodes[i].next.len() > level)
+                .filter(|&i| links_of(list, i).len() > level)
                 .collect();
             assert_eq!(walk(list, level), want, "level {level}");
         }
@@ -299,8 +315,9 @@ mod tests {
         for (got, want) in list.nodes.iter().zip(&want.nodes) {
             assert_eq!(got.key, want.key);
             assert_eq!(got.entry, want.entry);
-            assert_eq!(got.next, want.next);
+            assert_eq!(got.links_start_idx, want.links_start_idx);
         }
+        assert_eq!(list.links, want.links);
     }
 
     #[test]
@@ -406,7 +423,7 @@ mod tests {
         );
 
         list.set_successor(Some(APPLE_9), 0, None);
-        assert_eq!(*list.nodes[APPLE_9].next, [None, Some(APPLE_3)]);
+        assert_eq!(*links_of(&list, APPLE_9), [None, Some(APPLE_3)]);
     }
 
     #[test]
@@ -440,7 +457,7 @@ mod tests {
         check_links(&list);
 
         assert_eq!(list.nodes.len(), 4);
-        assert_eq!(list.nodes[APPLE_9].next.len(), 2);
+        assert_eq!(list.links.len(), 7);
         assert_eq!(list.get(b"apple", 9), Some(&Entry::Tombstone));
     }
 
