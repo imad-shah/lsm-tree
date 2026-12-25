@@ -15,12 +15,12 @@ Every write gets a sequence number and is kept as a new version, so reads can se
 └── src/
     ├── lib.rs         # module declarations
     ├── checksum.rs    # crc32c
-    ├── codec.rs       # reads numbers and length-prefixed bytes off a slice, writes length-prefixed bytes
+    ├── codec.rs       # reads and writes length-prefixed bytes, reads numbers
     │
-    ├── engine.rs      # opens a data folder, replays WALs, put/get/remove/write/scan, flush, compaction
+    ├── engine.rs      # open, WAL replay, reads and writes, automatic flush, compaction
     ├── engine/
-    │   ├── filenames.rs     # names for tables, WALs, manifests, and CURRENT, and parsing them back
-    │   ├── manifest.rs      # crash-safe list of live tables, file numbers, last seq, first WAL to replay
+    │   ├── filenames.rs     # builds and parses table, WAL, manifest, and CURRENT names
+    │   ├── manifest.rs      # crash-safe record of live tables, file numbers, and last seq
     │   ├── version_edit.rs  # one change to the set of live tables, encode/decode
     │   └── wal.rs           # write-ahead log that syncs every batch before the memtable sees it
     │
@@ -34,6 +34,9 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     │   └── writer.rs        # splits records into fragments across fixed-size blocks
     │
     ├── memtable.rs    # in-memory sorted write buffer
+    ├── memtable/
+    │   └── skip_list.rs     # sorted list with express lanes that holds the memtable's records
+    │
     ├── merge.rs       # merges sorted sources into one stream of all versions
     ├── record.rs      # on-disk record format, encode/decode
     ├── write_batch.rs # puts and deletes encoded as one unit, encode/decode
