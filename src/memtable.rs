@@ -2,6 +2,9 @@ use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+mod skip_list;
+
 /// In-memory, sorted write buffer
 ///
 /// Every [`InternalKey`] (user key + sequence number) maps to an [`Entry`], which is either a
@@ -70,6 +73,7 @@ impl MemTable {
 mod tests {
     use super::*;
     use crate::test_util::{ikey, val};
+    use std::collections::BTreeMap;
 
     #[test]
     fn missing_key_get_returns_none() {
@@ -215,5 +219,72 @@ mod tests {
             (&k_20_old, &v_20_old),
         ];
         assert_eq!(v, expected);
+    }
+
+    #[test]
+    fn snapshot_between_versions_stops_at_a_delete_or_the_next_key() {
+        let mut m = MemTable::new();
+        m.put(b"b".to_vec(), 1, vec![42]);
+        m.put(b"a".to_vec(), 9, b"new".to_vec());
+        m.put(b"a".to_vec(), 3, b"old".to_vec());
+        m.remove(b"a", 6);
+
+        assert_eq!(m.get(b"a", 2), None);
+        assert_eq!(m.get(b"a", 5), Some(&val(b"old")));
+        assert_eq!(m.get(b"a", 8), Some(&Entry::Tombstone));
+        assert_eq!(m.get(b"a", 9), Some(&val(b"new")));
+        assert_eq!(m.get(b"a", u64::MAX), Some(&val(b"new")));
+    }
+
+    #[test]
+    fn replacing_an_exact_internal_key_keeps_other_versions() {
+        let mut m = MemTable::default();
+        assert!(m.is_empty());
+        m.put(vec![], 1, vec![1]);
+        m.put(vec![], u64::MAX, vec![2]);
+        m.remove(b"", u64::MAX);
+        assert_eq!(m.get(b"", u64::MAX), Some(&Entry::Tombstone));
+        m.put(vec![], u64::MAX, vec![]);
+        assert_eq!(m.get(b"", 0), None);
+        assert_eq!(m.get(b"", u64::MAX - 1), Some(&val(&[1])));
+        let rows: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(
+            rows,
+            vec![(ikey(b"", u64::MAX), val(b"")), (ikey(b"", 1), val(&[1]))]
+        );
+    }
+
+    #[test]
+    fn mixed_history_matches_an_ordered_map() {
+        let keys: &[&[u8]] = &[b"", b"a", b"aa", b"a\0", b"b", &[0xff], &[0, 1]];
+        let mut m = MemTable::new();
+        let mut model = BTreeMap::new();
+        for i in 0..2048_u64 {
+            let key = keys[(i * 5 % 7) as usize];
+            let seq = 1 + (i * 97 % 193);
+            let entry = if i % 5 == 0 {
+                m.remove(key, seq);
+                Entry::Tombstone
+            } else {
+                let v = i.to_le_bytes().to_vec();
+                m.put(key.to_vec(), seq, v.clone());
+                Entry::Value(v)
+            };
+            model.insert(ikey(key, seq), entry);
+            if i % 31 == 0 || i == 2047 {
+                assert_eq!(m.is_empty(), model.is_empty());
+                assert!(m.iter().eq(model.iter()), "iteration after operation {i}");
+                for &k in keys.iter().chain([b"absent".as_slice()].iter()) {
+                    for read in [0, 1, 47, 101, 193, u64::MAX] {
+                        let want = model
+                            .range(ikey(k, read)..)
+                            .next()
+                            .filter(|(found, _)| found.user_key == k)
+                            .map(|(_, entry)| entry);
+                        assert_eq!(m.get(k, read), want, "i={i}, key={k:?}, read={read}");
+                    }
+                }
+            }
+        }
     }
 }
