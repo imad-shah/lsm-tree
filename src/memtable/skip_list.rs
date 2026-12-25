@@ -17,16 +17,20 @@
 //! Example: searching for apple@5
 //!
 //! ```text
-//! level  at       next      then
-//! 2      head     apple@3   too far, drop
-//! 1      head     apple@9   move
-//! 1      apple@9  apple@3   too far, drop
-//! 0      apple@9  apple@6   move
-//! 0      apple@6  apple@3   too far, so apple@3 is the answer
+//! level 2: head ------------------------x apple@3
+//!           v
+//! level 1: head => apple@9 -------------x apple@3
+//!                     v
+//! level 0: head -> apple@9 => apple@6 --x apple@3 -> banana@1
+//!                                            ^
+//!                                          found
+//! We start at level 2, see the next node is apple@3 (past the target), and drop.
+//! On level 1, apple@9 sorts before apple@5, so we move to it, then see apple@3
+//! is past the target again and drop. On level 0, we move to apple@6, see apple@3
+//! is past the target, and return it.
 //! ```
-//!
-//! Nodes live in a `Vec` in the order they were added, and links are indexes into it. A
-//! node never moves to another index, so adding one only changes the links around it
+//
+//! Nodes live in a `Vec` in the order they were added, and links are indexes into it.
 
 use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
@@ -53,7 +57,7 @@ struct Node {
 
 /// A sorted map from [`InternalKey`] to [`Entry`]
 #[derive(Default)]
-struct SkipList {
+pub(crate) struct SkipList {
     /// Every node, in the order they were added
     nodes: Vec<Node>,
     /// The first node on each level
@@ -63,8 +67,34 @@ struct SkipList {
 }
 
 impl SkipList {
-    fn new() -> Self {
-        Self::default()
+    /// The newest entry for `key` at or before `seq`
+    ///
+    /// A deleted key comes back as `Some(Entry::Tombstone)`. `None` means the list has no
+    /// version of `key` that old
+    pub(crate) fn get(&self, key: &[u8], seq: SeqNum) -> Option<&Entry> {
+        let target = InternalKey {
+            user_key: key.to_vec(),
+            seq,
+        };
+        let node = &self.nodes[self.lower_bound(&target)?];
+        (node.key.user_key == key).then_some(&node.entry)
+    }
+
+    /// Adds `key` at a random height, or replaces its entry if it's already here
+    pub(crate) fn insert(&mut self, key: InternalKey, entry: Entry) {
+        let height = height_from(self.next_random());
+        self.insert_at_height(key, entry, height);
+    }
+
+    pub(crate) fn iter(&self) -> Iter<'_> {
+        Iter {
+            list: self,
+            upcoming: self.successor(None, 0),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
     }
 
     /// Returns the node after `current` on this `level`,
@@ -80,19 +110,6 @@ impl SkipList {
     fn lower_bound(&self, target: &InternalKey) -> Link {
         let path = self.find_path(target);
         self.successor(path[0], 0)
-    }
-
-    /// The newest entry for `key` at or before `seq`
-    ///
-    /// A deleted key comes back as `Some(Entry::Tombstone)`. `None` means the list has no
-    /// version of `key` that old
-    fn get(&self, key: &[u8], seq: SeqNum) -> Option<&Entry> {
-        let target = InternalKey {
-            user_key: key.to_vec(),
-            seq,
-        };
-        let node = &self.nodes[self.lower_bound(&target)?];
-        (node.key.user_key == key).then_some(&node.entry)
     }
 
     /// Points `current` at `to` on this `level`,
@@ -155,23 +172,9 @@ impl SkipList {
         }
     }
 
-    /// Adds `key` at a random height, or replaces its entry if it's already here
-    fn insert(&mut self, key: InternalKey, entry: Entry) {
-        let height = height_from(self.next_random());
-        self.insert_at_height(key, entry, height);
-    }
-
-    /// Every key and entry in key order
-    fn iter(&self) -> Iter<'_> {
-        Iter {
-            list: self,
-            upcoming: self.successor(None, 0),
-        }
-    }
-
     /// The next random number, using splitmix64
     ///
-    /// The seed is fixed, so the same inserts always build the same list
+    /// fixed seed
     fn next_random(&mut self) -> u64 {
         self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.rng;
@@ -192,7 +195,7 @@ fn height_from(mut random: u64) -> usize {
 }
 
 /// Walks level 0 of a [`SkipList`]
-struct Iter<'a> {
+pub(crate) struct Iter<'a> {
     list: &'a SkipList,
     /// The node to return next, or `None` once they've all been returned
     upcoming: Link,
@@ -283,7 +286,7 @@ mod tests {
 
     #[test]
     fn follows_the_module_doc_example() {
-        let mut list = SkipList::new();
+        let mut list = SkipList::default();
         list.insert_at_height(ikey(b"banana", 1), val(b"yellow"), 1);
         list.insert_at_height(ikey(b"apple", 9), val(b"red"), 2);
         list.insert_at_height(ikey(b"apple", 3), val(b"green"), 3);
@@ -354,7 +357,7 @@ mod tests {
 
     #[test]
     fn empty_list_finds_nothing() {
-        let list = SkipList::new();
+        let list = SkipList::default();
         assert_eq!(list.lower_bound(&ikey(b"apple", 1)), None);
         assert_eq!(list.get(b"apple", 1), None);
         assert!(list.iter().next().is_none());
@@ -363,7 +366,7 @@ mod tests {
     #[test]
     fn lookups_match_a_linear_search() {
         let keys: [&[u8]; 6] = [b"", b"a", b"a\0", b"apple", b"banana", &[0xff]];
-        let mut list = SkipList::new();
+        let mut list = SkipList::default();
         let mut rows = Vec::new();
         for i in 0..200_u64 {
             let seq = [0, u64::MAX, i * 2][(i % 3) as usize];
@@ -408,7 +411,7 @@ mod tests {
 
     #[test]
     fn nodes_can_go_at_the_front_middle_and_end() {
-        let mut list = SkipList::new();
+        let mut list = SkipList::default();
         list.insert_at_height(ikey(b"banana", 1), val(b"yellow"), 2);
         list.insert_at_height(ikey(b"apple", 1), val(b"red"), 1);
         list.insert_at_height(ikey(b"grape", 1), val(b"purple"), 3);
@@ -443,7 +446,7 @@ mod tests {
 
     #[test]
     fn links_stay_right_after_every_insert() {
-        let mut list = SkipList::new();
+        let mut list = SkipList::default();
         let mut model = BTreeMap::new();
         for i in 0..500_u64 {
             let n = i * 7919 % 401;
@@ -459,8 +462,8 @@ mod tests {
 
     #[test]
     fn keys_added_in_order_or_in_reverse_give_the_same_rows() {
-        let mut ascending = SkipList::new();
-        let mut descending = SkipList::new();
+        let mut ascending = SkipList::default();
+        let mut descending = SkipList::default();
         for n in 0..300_u64 {
             ascending.insert(ikey(&n.to_be_bytes(), 1), val(b"red"));
             descending.insert(ikey(&(299 - n).to_be_bytes(), 1), val(b"red"));
@@ -473,7 +476,7 @@ mod tests {
 
     #[test]
     fn random_heights_thin_out_and_match_an_ordered_map() {
-        let mut list = SkipList::new();
+        let mut list = SkipList::default();
         let mut model = BTreeMap::new();
         for i in 0..2000_u64 {
             let n = i * 7919 % 1601;

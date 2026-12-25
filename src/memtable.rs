@@ -1,8 +1,7 @@
 use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
-use std::collections::BTreeMap;
+use skip_list::SkipList;
 
-#[cfg(test)]
 mod skip_list;
 
 /// In-memory, sorted write buffer
@@ -15,7 +14,7 @@ mod skip_list;
 /// versions of the same key in older SSTables
 #[derive(Default)]
 pub(crate) struct MemTable {
-    store: BTreeMap<InternalKey, Entry>,
+    store: SkipList,
 }
 
 impl MemTable {
@@ -30,15 +29,7 @@ impl MemTable {
     /// - `None`: this memtable has no version of `key` at or before `read_seq`
     ///   (an older SSTable might)
     pub(crate) fn get(&self, key: &[u8], read_seq: SeqNum) -> Option<&Entry> {
-        self.store
-            .range(
-                InternalKey {
-                    user_key: key.to_vec(),
-                    seq: read_seq,
-                }..,
-            )
-            .next()
-            .and_then(|(k, v)| (k.user_key == key).then_some(v))
+        self.store.get(key, read_seq)
     }
 
     pub(crate) fn put(&mut self, key: Vec<u8>, seq: SeqNum, value: Vec<u8>) {
