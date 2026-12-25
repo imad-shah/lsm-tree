@@ -126,6 +126,8 @@ mod wal;
 
 /// Data block size target for every table the engine writes, see [`SsTableBuilder::new`]
 const BLOCK_SIZE_TARGET: usize = 4096;
+/// How big the memtable can get before the next write flushes it
+const MEMTABLE_SIZE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The storage engine
 pub(crate) struct Engine {
@@ -144,6 +146,8 @@ pub(crate) struct Engine {
     /// Why the engine stopped taking writes, once a WAL write or sync fails. `None` while it
     /// runs normally
     stopped: Option<io::ErrorKind>,
+    /// Size limit of [`MemTable`] before it gets flushed
+    memtable_limit: usize,
 }
 
 /// One table the engine reads from
@@ -352,6 +356,7 @@ impl Engine {
             manifest,
             wal: None,
             stopped: None,
+            memtable_limit: MEMTABLE_SIZE_LIMIT,
         };
         let mut torn_wals = Vec::new();
         let mut prev = None;
@@ -553,6 +558,10 @@ impl Engine {
     /// compaction returns [`EngineError::Stopped`] until it's reopened. Reads keep working
     /// as normal during this state
     ///
+    /// A memtable that has reached its size limit is flushed first. If that flush fails, the
+    /// batch isn't written, and the next write tries the flush again. Old WALs the flush
+    /// couldn't delete aren't reported here, since the next flush tries them again too
+    ///
     /// Note: If we get an error from a WAL write, the batch may or may not have reached
     /// the disk. There is a case where all of its bytes can land even though the sync
     /// still fails, which would mean the batch will resurrect on the next open
@@ -564,12 +573,15 @@ impl Engine {
     /// - [`EngineError::Wal`] if the WAL can't be created, written, or synced. A failed write
     ///   or sync also stops the engine
     /// - [`EngineError::Manifest`] if this is the first WAL and its number can't be saved
+    /// - Any error from [`Engine::flush`], if the memtable was full
     pub(crate) fn write(&mut self, batch: WriteBatch) -> Result<(), EngineError> {
         self.check_running()?;
         if batch.is_empty() {
             return Ok(());
         }
-
+        if self.memtable.size() >= self.memtable_limit {
+            self.flush()?;
+        }
         // ensure we have enough space in seq
         // to store this upcoming batch
         let end = self
@@ -1583,6 +1595,103 @@ mod tests {
         eng.flush().unwrap();
         assert_eq!(table_numbers(&eng), [3, 6]);
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
+    }
+
+    #[test]
+    fn a_full_memtable_is_flushed_before_the_next_write() {
+        let (_dir, mut eng) = open_engine();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+
+        // one byte below the limit
+        eng.memtable_limit = eng.memtable.size() + 1;
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        assert!(table_numbers(&eng).is_empty());
+
+        // right at the limit
+        eng.memtable_limit = eng.memtable.size();
+        eng.put(b"cherry".to_vec(), b"pink".to_vec()).unwrap();
+        assert_eq!(table_numbers(&eng), [3]);
+        assert_eq!(eng.memtable.iter().count(), 1);
+
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+        assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
+        assert_eq!(eng.get(b"cherry").unwrap(), Some(b"pink".to_vec()));
+    }
+
+    #[test]
+    fn an_empty_batch_never_flushes() {
+        let (_dir, mut eng) = open_engine();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.memtable_limit = 1;
+        eng.write(WriteBatch::new()).unwrap();
+        assert!(table_numbers(&eng).is_empty());
+    }
+
+    #[test]
+    fn a_write_whose_flush_fails_is_not_written() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.memtable_limit = 1;
+
+        // the flush takes number 3, and something is already there
+        fs::write(table(&dir, 3), b"taken").unwrap();
+        let err = eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Build(SsTableBuilderError::Io(e))
+                if e.kind() == ErrorKind::AlreadyExists),
+            "got {err:?}"
+        );
+        assert_eq!(eng.seq, 1);
+        assert_eq!(wal_records(&dir, 2).len(), 1);
+        assert_eq!(eng.get(b"banana").unwrap(), None);
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+
+        // the next write flushes as table 4
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        assert_eq!(table_numbers(&eng), [4]);
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+        assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
+    }
+
+    #[test]
+    fn a_full_memtable_from_replay_is_flushed_by_the_first_write() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        drop(eng);
+
+        let (mut eng, _) = reopen(&dir);
+        assert!(table_numbers(&eng).is_empty());
+        eng.memtable_limit = eng.memtable.size();
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        assert_eq!(table_numbers(&eng).len(), 1);
+        assert_eq!(eng.memtable.iter().count(), 1);
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+    }
+
+    #[test]
+    fn writes_survive_many_automatic_flushes_and_a_reopen() {
+        let (dir, mut eng) = open_engine();
+        eng.memtable_limit = 1000;
+        let mut model = std::collections::BTreeMap::new();
+        for i in 0..100 {
+            // every key gets written twice, and some are deleted the second time
+            let k = key(i % 50);
+            if i >= 50 && i % 7 == 0 {
+                eng.remove(&k).unwrap();
+                model.remove(&k);
+            } else {
+                let value = i.to_be_bytes().to_vec();
+                eng.put(k.clone(), value.clone()).unwrap();
+                model.insert(k, value);
+            }
+        }
+        assert!(eng.sstables.len() > 3);
+        let want: Vec<_> = model.into_iter().collect();
+        assert_eq!(scan_at(&eng, eng.seq), want);
+        drop(eng);
+
+        let (eng, _) = reopen(&dir);
+        assert_eq!(scan_at(&eng, eng.seq), want);
     }
 
     #[test]

@@ -4,6 +4,9 @@ use skip_list::SkipList;
 
 mod skip_list;
 
+/// Rough memory a record uses besides its key and value bytes
+const RECORD_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>();
+
 /// In-memory, sorted write buffer
 ///
 /// Every [`InternalKey`] (user key + sequence number) maps to an [`Entry`], which is either a
@@ -15,6 +18,7 @@ mod skip_list;
 #[derive(Default)]
 pub(crate) struct MemTable {
     store: SkipList,
+    size: usize,
 }
 
 impl MemTable {
@@ -33,6 +37,7 @@ impl MemTable {
     }
 
     pub(crate) fn put(&mut self, key: Vec<u8>, seq: SeqNum, value: Vec<u8>) {
+        self.size += key.len() + value.len() + RECORD_OVERHEAD;
         let key = InternalKey { user_key: key, seq };
         let value = Entry::Value(value);
         self.store.insert(key, value);
@@ -43,6 +48,7 @@ impl MemTable {
     /// This records a tombstone even if the key was never written to this
     /// memtable, because the key may still be live in an older SSTable
     pub(crate) fn remove(&mut self, key: &[u8], seq: SeqNum) {
+        self.size += key.len() + RECORD_OVERHEAD;
         let key = InternalKey {
             user_key: key.to_vec(),
             seq,
@@ -57,6 +63,10 @@ impl MemTable {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.store.is_empty()
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.size
     }
 }
 
@@ -210,6 +220,18 @@ mod tests {
             (&k_20_old, &v_20_old),
         ];
         assert_eq!(v, expected);
+    }
+
+    #[test]
+    fn size_counts_every_version_and_tombstone() {
+        let mut table = MemTable::new();
+        assert_eq!(table.size(), 0);
+        table.put(b"apple".to_vec(), 1, b"red".to_vec());
+        assert_eq!(table.size(), 8 + RECORD_OVERHEAD);
+        table.put(b"apple".to_vec(), 2, b"".to_vec());
+        assert_eq!(table.size(), 13 + 2 * RECORD_OVERHEAD);
+        table.remove(b"apple", 3);
+        assert_eq!(table.size(), 18 + 3 * RECORD_OVERHEAD);
     }
 
     #[test]
