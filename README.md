@@ -44,6 +44,7 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     ├── sstable.rs     # writes and reads sorted on-disk tables
     ├── sstable/
     │   ├── block.rs         # sorted records + offsets + checksum
+    │   ├── bloom_filter.rs  # tells a lookup when a key can't be in the table
     │   ├── builder.rs       # writes records into data blocks, then index and footer
     │   ├── format.rs        # block handle and footer encoding
     │   └── reader.rs        # opens a table, point lookups, and block-by-block iteration
