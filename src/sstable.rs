@@ -49,6 +49,7 @@
 //! - [`reader`]: opens a table for point lookups and in-order iteration
 
 mod block;
+mod bloom_filter;
 mod builder;
 mod format;
 mod reader;
