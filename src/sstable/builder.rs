@@ -14,7 +14,7 @@
 //! hold it
 //!
 //! Every user key also goes into a [`bloom_filter`](super::bloom_filter), which is written
-//! after the last data block. The metaindex block has one record, [`BLOOM_FILTER_KEY`] mapped
+//! after the last data block. The metaindex block has one record, [`bloom_filter_key`] mapped
 //! to the filter's handle
 //!
 //! The [`Footer`] at the end points at the metaindex and index blocks
@@ -23,7 +23,7 @@ use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
 use crate::sstable::block::{BlockBuilder, BlockError};
 use crate::sstable::bloom_filter::FilterBuilder;
-use crate::sstable::format::{BLOOM_FILTER_KEY, BlockHandle, Footer};
+use crate::sstable::format::{BlockHandle, Footer, bloom_filter_key};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -174,14 +174,10 @@ impl SsTableBuilder {
         let filter_handle = self.append(&filter_bytes)?;
 
         // the metaindex says where the filter landed
-        let key = InternalKey {
-            user_key: BLOOM_FILTER_KEY.to_vec(),
-            seq: 0,
-        };
         let entry = Entry::Value(filter_handle.encode().to_vec());
 
         let mut metaindex_block = BlockBuilder::new();
-        metaindex_block.add(&key, &entry)?;
+        metaindex_block.add(&bloom_filter_key(), &entry)?;
         let metaindex_bytes = metaindex_block.finish()?;
         let metaindex_handle = self.append(&metaindex_bytes)?;
 
@@ -285,6 +281,7 @@ mod tests {
     use super::*;
     use crate::sstable::block::Block;
     use crate::sstable::bloom_filter::Filter;
+    use crate::sstable::format::BLOOM_FILTER_KEY;
     use crate::test_util::{ikey, val};
     use tempfile::tempdir;
 

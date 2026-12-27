@@ -24,6 +24,8 @@
 //!         └──────────────────┴──────────────────┴───────┘
 //! ```
 
+use crate::keys::InternalKey;
+
 /// Last 8 bytes of every table, marks the file as an SSTable
 ///
 /// The trailing `01` is the format version, so a file from another version fails with
@@ -32,6 +34,15 @@ pub(crate) const MAGIC: &[u8; 8] = b"LSMTBL01";
 
 /// Metaindex key of the bloom filter's handle
 pub(crate) const BLOOM_FILTER_KEY: &[u8] = b"filter.bloom";
+
+/// [`BLOOM_FILTER_KEY`] as the metaindex stores it. Metaindex records have no versions, so the
+/// seq is always 0
+pub(crate) fn bloom_filter_key() -> InternalKey {
+    InternalKey {
+        user_key: BLOOM_FILTER_KEY.to_vec(),
+        seq: 0,
+    }
+}
 
 /// Errors from decoding a handle or footer
 #[derive(Debug)]
@@ -55,6 +66,11 @@ pub(crate) struct BlockHandle {
 impl BlockHandle {
     /// Two `u64`s, offset then size
     pub(crate) const ENCODED_SIZE: usize = 16;
+
+    /// Where the block ends, or `None` if `offset + size` overflows
+    pub(crate) fn end(&self) -> Option<u64> {
+        self.offset.checked_add(self.size)
+    }
 
     /// Writes `offset` then `size`, each as a little-endian `u64`
     pub(crate) fn encode(&self) -> [u8; Self::ENCODED_SIZE] {
@@ -141,6 +157,14 @@ mod tests {
                 size: 89,
             },
         }
+    }
+
+    #[test]
+    fn handle_end_is_none_on_overflow() {
+        let end = |offset, size| BlockHandle { offset, size }.end();
+        assert_eq!(end(110, 69), Some(179));
+        assert_eq!(end(u64::MAX, 0), Some(u64::MAX));
+        assert_eq!(end(u64::MAX, 1), None);
     }
 
     #[test]
