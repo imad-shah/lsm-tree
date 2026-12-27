@@ -1,12 +1,14 @@
 //! Reads an SSTable written by [`SsTableBuilder`](super::builder::SsTableBuilder)
 //!
-//! [`SsTableReader::open`] reads the footer, then uses its handles to load the index
-//! block into memory. That happens once per table
+//! [`SsTableReader::open`] reads the footer, then uses its handles to load the bloom filter
+//! and the index block into memory. That happens once per table
 //!
-//! After that, each data block costs one disk read. [`SsTableReader::get`] seeks the
-//! in-memory index for the one data block that could hold the key, reads it, and seeks
-//! inside it. [`SsTableIter`] walks the index in order and reads each data block when it
-//! gets to it
+//! After that, each data block costs one disk read. [`SsTableReader::get`] asks the filter
+//! first, and stops there if the key isn't in the table. Otherwise it seeks the in-memory
+//! index for the one data block that could hold the key, reads it, and seeks inside it
+//!
+//! [`SsTableIter`] walks the index in order and reads each data block when it gets to it. It
+//! wants every record, so it doesn't use the filter
 //!
 //! Both go through [`SsTableReader::data_block`], which turns an index position into a
 //! data block read from disk
@@ -15,7 +17,8 @@ use crate::entry::Entry;
 use crate::keys::InternalKey;
 use crate::record::Record;
 use crate::sstable::block::{Block, BlockError};
-use crate::sstable::format::{BlockHandle, Footer, FormatError};
+use crate::sstable::bloom_filter::{Filter, FilterError};
+use crate::sstable::format::{BlockHandle, Footer, FormatError, bloom_filter_key};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -27,7 +30,8 @@ use std::sync::Arc;
 pub(crate) enum SsTableReaderError {
     /// The file couldn't be opened, its size couldn't be read, or a read failed
     Io(io::Error),
-    /// The footer's magic is wrong, or an index record's value isn't a 16 byte handle
+    /// The footer's magic is wrong, or an index or metaindex record's value isn't a 16 byte
+    /// handle
     Format(FormatError),
     /// A block failed its checksum, has bad offsets, or holds a record that won't decode
     Block(BlockError),
@@ -35,12 +39,16 @@ pub(crate) enum SsTableReaderError {
     TooShort,
     /// A data block handle reaches past the data blocks, or `offset + size` overflows
     HandleOutOfBounds(BlockHandle),
-    /// The metaindex and index don't sit back to back right before the footer, or the
-    /// index is empty
+    /// The filter, metaindex, and index don't sit back to back right before the footer, or
+    /// the index is empty
     BadLayout,
     /// An index record is a tombstone instead of a handle, or every key in the block it
     /// points at is smaller than the index key
     BadIndexEntry,
+    /// The bloom filter's metaindex record is a tombstone instead of a handle
+    BadMetaindexEntry,
+    /// The bloom filter is corrupt
+    Filter(FilterError),
 }
 
 impl From<io::Error> for SsTableReaderError {
@@ -55,34 +63,44 @@ impl From<FormatError> for SsTableReaderError {
     }
 }
 
+impl From<FilterError> for SsTableReaderError {
+    fn from(value: FilterError) -> Self {
+        Self::Filter(value)
+    }
+}
+
 impl From<BlockError> for SsTableReaderError {
     fn from(value: BlockError) -> Self {
         Self::Block(value)
     }
 }
 
-/// An open SSTable, with its index block in memory
+/// An open SSTable, with its index block and bloom filter in memory
 ///
-/// The data blocks stay on disk. Each `get` reads one of them, and [`SsTableIter`]
+/// The data blocks stay on disk. Each `get` reads at most one of them, and [`SsTableIter`]
 /// reads them one at a time
 pub(crate) struct SsTableReader {
     /// Opened read only in `open` and kept open, so every block read goes through it
     file: File,
-    /// Where the metaindex starts. The data blocks and the filter come before it, so every
-    /// data block handle has to end at or before this
+    /// Where the data blocks end. That's where the filter starts, or the metaindex if there's
+    /// no filter. Every data block handle has to end at or before this
     data_end: u64,
     /// The index block, one record per data block. Read once in `open` and searched by
     /// every `get`, so it never comes off disk again
     index: Block,
+    /// Says which user keys can't be in the table. `None` if the table was written without one
+    filter: Option<Filter>,
 }
 
 impl SsTableReader {
-    /// Opens the table at `path` and loads its index into memory
+    /// Opens the table at `path` and loads its index and bloom filter into memory
     ///
     /// The footer goes first, since it's always the last 40 bytes. Its handles say
     /// where the metaindex and index blocks are. Both go through
-    /// [`SsTableReader::read_block`], which checks their checksums. The metaindex is
-    /// dropped since the filter isn't used yet, and the index is kept
+    /// [`SsTableReader::read_block`], which checks their checksums
+    ///
+    /// The metaindex says where the filter is, and it's dropped once the filter is loaded. A
+    /// table without a filter still opens, and every `get` on it goes to the index
     ///
     /// Data blocks aren't read here. A corrupt data block only shows up when `get` or
     /// the iterator reaches it
@@ -92,9 +110,11 @@ impl SsTableReader {
     /// - [`SsTableReaderError::Io`] if the file can't be opened or read
     /// - [`SsTableReaderError::TooShort`] if the file can't hold a footer
     /// - [`SsTableReaderError::Format`] if the footer's magic is wrong
-    /// - [`SsTableReaderError::BadLayout`] if the metaindex and index aren't back to back
-    ///   right before the footer, or the index is empty
+    /// - [`SsTableReaderError::BadLayout`] if the filter, metaindex, and index aren't back to
+    ///   back right before the footer, or the index is empty
     /// - [`SsTableReaderError::Block`] if the metaindex or index block is corrupt
+    /// - [`SsTableReaderError::Filter`] if the filter is corrupt
+    /// - anything [`SsTableReader::filter_handle`] returns
     pub(crate) fn open(path: &Path) -> Result<Self, SsTableReaderError> {
         let f = File::open(path)?;
         // the footer is always the last 40 bytes, so the file size says where it starts
@@ -105,55 +125,47 @@ impl SsTableReader {
         let mut buf = [0u8; Footer::ENCODED_SIZE];
         let footer_start = file_size - Footer::ENCODED_SIZE as u64;
         f.read_exact_at(&mut buf, footer_start)?;
-
-        // nothing in the footer can be trusted yet, so its handles get checked before
-        // anything is read through them
         let footer = Footer::decode(&buf)?;
 
-        // if the index block doesn't end where the footer starts, bad layout
-        // also checks to make sure they don't overflow
-        if footer
-            .index
-            .offset
-            .checked_add(footer.index.size)
-            .ok_or(SsTableReaderError::BadLayout)?
-            != footer_start
-        {
+        if footer.index.end() != Some(footer_start) {
             return Err(SsTableReaderError::BadLayout);
         }
 
-        // if the metaindex block doesn't end where the index block starts, bad layout
-        // also checks to make sure they don't overflow
-        if footer
-            .metaindex
-            .offset
-            .checked_add(footer.metaindex.size)
-            .ok_or(SsTableReaderError::BadLayout)?
-            != footer.index.offset
-        {
+        if footer.metaindex.end() != Some(footer.index.offset) {
             return Err(SsTableReaderError::BadLayout);
         }
 
-        // right now it just drops the meta index because we dont use it yet
-        Self::read_block(&f, footer.metaindex, footer_start)?;
-        // but we do keep the index block in memory
+        let metaindex = Self::read_block(&f, footer.metaindex, footer_start)?;
+        let (filter, data_end) = match Self::filter_handle(&metaindex)? {
+            Some(handle) => {
+                if handle.end() != Some(footer.metaindex.offset) {
+                    return Err(SsTableReaderError::BadLayout);
+                }
+                let bytes = Self::read_bytes(&f, handle, footer.metaindex.offset)?;
+                let filter = Filter::decode(bytes)?;
+                (Some(filter), handle.offset)
+            }
+            None => (None, footer.metaindex.offset),
+        };
         let index = Self::read_block(&f, footer.index, footer_start)?;
         if index.is_empty() {
             return Err(SsTableReaderError::BadLayout);
         }
         Ok(Self {
             file: f,
-            // the data blocks and the filter fill the file from 0 up to the metaindex
-            data_end: footer.metaindex.offset,
+            data_end,
             index,
+            filter,
         })
     }
 
     /// Looks up the newest version of `target.user_key` with a seq at or below
     /// `target.seq`
     ///
-    /// The first index key `>= target` is the last key of the only data block that can
-    /// hold it. That block is read from disk and searched the same way
+    /// If the filter says the user key isn't here, nothing is read from disk
+    ///
+    /// Otherwise, the first index key `>= target` is the last key of the only data block that
+    /// can hold it. That block is read from disk and searched the same way
     ///
     /// - `Some(Entry::Value(_))`: the key is live in this table at `target.seq`
     /// - `Some(Entry::Tombstone)`: the key was deleted, so callers must stop searching
@@ -166,6 +178,12 @@ impl SsTableReader {
     /// corrupt. Corruption is never reported as `None`, since that would send the
     /// engine on to older tables
     pub(crate) fn get(&self, target: &InternalKey) -> Result<Option<Entry>, SsTableReaderError> {
+        if let Some(filter) = &self.filter
+            && !filter.may_contain(&target.user_key)
+        {
+            return Ok(None);
+        }
+
         // position of the first index key >= target, which picks the only block that
         // can hold target. len() means every index key is smaller, so target is past
         // the end of the table
@@ -203,42 +221,71 @@ impl SsTableReader {
         let index_record = self.index.record_at(i)?;
 
         // turn the index record's value back into the handle the builder stored
-        let Entry::Value(bytes) = index_record.entry else {
-            return Err(SsTableReaderError::BadIndexEntry);
-        };
-        let handle = BlockHandle::decode(&bytes)?;
+        let handle = Self::decode_handle(&index_record.entry, SsTableReaderError::BadIndexEntry)?;
 
-        // read and check the block that handle points at. data blocks all sit before
-        // the metaindex, so that's as far as the handle can reach
+        // read and check the block that handle points at. it can't reach past `data_end`,
+        // where the data blocks stop
         Self::read_block(&self.file, handle, self.data_end)
     }
 
-    /// Reads the block `handle` points at from `file` and checks it
+    /// Finds the bloom filter's handle in the metaindex
     ///
-    /// This is the only place blocks come off disk. `open` uses it for the metaindex
-    /// and index, and [`SsTableReader::data_block`] uses it for data blocks. It takes
-    /// the file as an argument instead of `&self`, so `open` can use it before the
-    /// reader exists
+    /// `None` means the table has no filter
+    ///
+    /// # Errors
+    ///
+    /// - [`SsTableReaderError::BadMetaindexEntry`] if the record is a tombstone
+    /// - [`SsTableReaderError::Format`] if its value isn't a 16 byte handle
+    /// - [`SsTableReaderError::Block`] if the record won't decode
+    fn filter_handle(metaindex: &Block) -> Result<Option<BlockHandle>, SsTableReaderError> {
+        let key = bloom_filter_key();
+        match metaindex.seek(&key)? {
+            Some(r) if r.key == key => {
+                Self::decode_handle(&r.entry, SsTableReaderError::BadMetaindexEntry).map(Some)
+            }
+            // seek can land on a later key, which isn't the filter's
+            _ => Ok(None),
+        }
+    }
+
+    /// Decodes the handle stored in an index or metaindex record's value
+    ///
+    /// # Errors
+    ///
+    /// - `if_tombstone` if there's no value to decode
+    /// - [`SsTableReaderError::Format`] if the value isn't a 16 byte handle
+    fn decode_handle(
+        entry: &Entry,
+        if_tombstone: SsTableReaderError,
+    ) -> Result<BlockHandle, SsTableReaderError> {
+        let Entry::Value(bytes) = entry else {
+            return Err(if_tombstone);
+        };
+        Ok(BlockHandle::decode(bytes)?)
+    }
+
+    /// Reads the bytes `handle` points at from `file`
     ///
     /// The handle has to end at or before `limit`. That check comes before the read, so
     /// a corrupt size can't make the buffer bigger than the file
+    ///
+    /// It takes the file as an argument instead of `&self`, so `open` can use it before the
+    /// reader exists
     ///
     /// # Errors
     ///
     /// - [`SsTableReaderError::HandleOutOfBounds`] if the handle ends past `limit` or
     ///   `offset + size` overflows
     /// - [`SsTableReaderError::Io`] if the read fails
-    /// - [`SsTableReaderError::Block`] if the bytes fail [`Block::decode`]
-    fn read_block(
+    fn read_bytes(
         file: &File,
         handle: BlockHandle,
         limit: u64,
-    ) -> Result<Block, SsTableReaderError> {
+    ) -> Result<Vec<u8>, SsTableReaderError> {
         // a corrupt handle could make offset + size wrap around, so that's out of bounds
         // too
         let end = handle
-            .offset
-            .checked_add(handle.size)
+            .end()
             .ok_or(SsTableReaderError::HandleOutOfBounds(handle))?;
         if end > limit {
             return Err(SsTableReaderError::HandleOutOfBounds(handle));
@@ -248,7 +295,23 @@ impl SsTableReader {
         // a shared &File is enough
         let mut buf = vec![0u8; handle.size as usize];
         file.read_exact_at(&mut buf, handle.offset)?;
+        Ok(buf)
+    }
 
+    /// Reads the block `handle` points at from `file` and checks it
+    ///
+    /// This is the only place blocks come off disk
+    ///
+    /// # Errors
+    ///
+    /// - anything [`SsTableReader::read_bytes`] returns
+    /// - [`SsTableReaderError::Block`] if the bytes fail [`Block::decode`]
+    fn read_block(
+        file: &File,
+        handle: BlockHandle,
+        limit: u64,
+    ) -> Result<Block, SsTableReaderError> {
+        let buf = SsTableReader::read_bytes(file, handle, limit)?;
         // checks the checksum and offsets. records get decoded later, one at a time
         Ok(Block::decode(buf)?)
     }
@@ -351,6 +414,7 @@ mod tests {
     use super::*;
     use crate::sstable::block::BlockBuilder;
     use crate::sstable::builder::SsTableBuilder;
+    use crate::sstable::format::BLOOM_FILTER_KEY;
     use crate::test_util::{ikey, val};
     use std::path::PathBuf;
     use tempfile::tempdir;
@@ -403,6 +467,33 @@ mod tests {
         let mut bytes = std::fs::read(path).unwrap();
         bytes[at] ^= 0xff;
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Swaps the metaindex for one whose only record is `key` mapped to whatever `edit`
+    /// returns for the filter's real handle
+    fn rewrite_metaindex(path: &Path, key: &[u8], edit: impl FnOnce(BlockHandle) -> Entry) {
+        let bytes = std::fs::read(path).unwrap();
+        let mut footer = footer_of(&bytes);
+        let meta_start = footer.metaindex.offset as usize;
+        let index_start = footer.index.offset as usize;
+        let index_end = index_start + footer.index.size as usize;
+
+        let metaindex = Block::decode(bytes[meta_start..index_start].to_vec()).unwrap();
+        let Entry::Value(v) = metaindex.record_at(0).unwrap().entry else {
+            panic!("metaindex record should hold an encoded handle");
+        };
+        let mut new_metaindex = BlockBuilder::new();
+        let entry = edit(BlockHandle::decode(&v).unwrap());
+        new_metaindex.add(&ikey(key, 0), &entry).unwrap();
+        let new_metaindex = new_metaindex.finish().unwrap();
+
+        footer.metaindex.size = new_metaindex.len() as u64;
+        footer.index.offset = footer.metaindex.offset + footer.metaindex.size;
+        let mut file = bytes[..meta_start].to_vec();
+        file.extend_from_slice(&new_metaindex);
+        file.extend_from_slice(&bytes[index_start..index_end]);
+        file.extend_from_slice(&footer.encode());
+        std::fs::write(path, file).unwrap();
     }
 
     /// Handle of data block `i`, taken from index record `i`
@@ -585,11 +676,109 @@ mod tests {
         let fp = write_table(dir.path());
         let meta = footer_of(&std::fs::read(&fp).unwrap()).metaindex;
         flip_byte(&fp, meta.offset as usize);
-        // the metaindex is dropped after open, but it's still checked
         assert!(matches!(
             SsTableReader::open(&fp),
             Err(SsTableReaderError::Block(BlockError::ChecksumMismatch))
         ));
+    }
+
+    #[test]
+    fn open_rejects_corrupt_filter() {
+        let dir = tempdir().unwrap();
+        let fp = write_table(dir.path());
+        let meta = footer_of(&std::fs::read(&fp).unwrap()).metaindex;
+        // the filter ends where the metaindex starts
+        flip_byte(&fp, meta.offset as usize - 1);
+        assert!(matches!(
+            SsTableReader::open(&fp),
+            Err(SsTableReaderError::Filter(FilterError::BadChecksum))
+        ));
+    }
+
+    #[test]
+    fn open_rejects_filter_not_ending_at_metaindex() {
+        let dir = tempdir().unwrap();
+        for (offset, size) in [(110, 68), (110, 70), (109, 69), (u64::MAX, 69)] {
+            let fp = write_table(dir.path());
+            rewrite_metaindex(&fp, BLOOM_FILTER_KEY, |real| {
+                assert_eq!((real.offset, real.size), (110, 69));
+                Entry::Value(BlockHandle { offset, size }.encode().to_vec())
+            });
+            assert!(
+                matches!(SsTableReader::open(&fp), Err(SsTableReaderError::BadLayout)),
+                "({offset}, {size})"
+            );
+            std::fs::remove_file(&fp).unwrap();
+        }
+    }
+
+    #[test]
+    fn open_rejects_metaindex_entry_that_is_not_a_handle() {
+        let dir = tempdir().unwrap();
+        let fp = write_table(dir.path());
+        rewrite_metaindex(&fp, BLOOM_FILTER_KEY, |handle| val(&handle.encode()[..15]));
+        assert!(matches!(
+            SsTableReader::open(&fp),
+            Err(SsTableReaderError::Format(FormatError::BadHandle(15)))
+        ));
+    }
+
+    #[test]
+    fn open_rejects_metaindex_entry_that_is_a_tombstone() {
+        let dir = tempdir().unwrap();
+        let fp = write_table(dir.path());
+        rewrite_metaindex(&fp, BLOOM_FILTER_KEY, |_| Entry::Tombstone);
+        assert!(matches!(
+            SsTableReader::open(&fp),
+            Err(SsTableReaderError::BadMetaindexEntry)
+        ));
+    }
+
+    #[test]
+    fn metaindex_record_with_another_key_is_not_the_filter() {
+        let dir = tempdir().unwrap();
+        let fp = write_table(dir.path());
+        // sorts after the filter's key, so a seek for the filter lands on it
+        rewrite_metaindex(&fp, b"other", |handle| {
+            Entry::Value(handle.encode().to_vec())
+        });
+        let reader = SsTableReader::open(&fp).unwrap();
+        assert!(reader.filter.is_none());
+        assert_eq!(reader.get(&ikey(b"apple", 9)).unwrap(), Some(val(b"red")));
+    }
+
+    #[test]
+    fn data_blocks_end_where_the_filter_starts() {
+        let dir = tempdir().unwrap();
+        let reader = SsTableReader::open(&write_table(dir.path())).unwrap();
+        let last = data_handle(&reader, 1);
+        assert_eq!(reader.data_end, last.offset + last.size);
+    }
+
+    #[test]
+    fn get_skips_the_data_block_when_the_filter_says_no() {
+        let dir = tempdir().unwrap();
+        let fp = write_table(dir.path());
+        flip_byte(&fp, 0);
+        let reader = SsTableReader::open(&fp).unwrap();
+        // apple and avocado both belong in block 0, which is corrupt
+        assert_eq!(reader.get(&ikey(b"avocado", 9)).unwrap(), None);
+        assert!(reader.get(&ikey(b"apple", 9)).is_err());
+    }
+
+    #[test]
+    fn table_without_a_filter_still_works() {
+        let dir = tempdir().unwrap();
+        let fp = dir.path().join("sstable.sst");
+        write_raw_table(&fp, &[(ikey(b"banana", 3), val(b"yellow"))], |handle| {
+            (ikey(b"banana", 3), Entry::Value(handle.encode().to_vec()))
+        });
+        let reader = SsTableReader::open(&fp).unwrap();
+        assert_eq!(
+            reader.get(&ikey(b"banana", 5)).unwrap(),
+            Some(val(b"yellow"))
+        );
+        assert_eq!(reader.get(&ikey(b"apple", 5)).unwrap(), None);
     }
 
     #[test]

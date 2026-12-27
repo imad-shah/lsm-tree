@@ -1406,12 +1406,8 @@ mod tests {
             eng.get(b"apple"),
             Err(EngineError::Read(SsTableReaderError::Block(_)))
         ));
-        // aa isn't in the table, but the index still points the lookup at the bad
-        // block, so it's an error instead of a miss
-        assert!(matches!(
-            eng.get(b"aa"),
-            Err(EngineError::Read(SsTableReaderError::Block(_)))
-        ));
+        // aa isn't in the filter, so the bad block is never read
+        assert_eq!(eng.get(b"aa").unwrap(), None);
         // banana is found in the newer table, so the bad one is never read
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
     }
