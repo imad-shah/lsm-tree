@@ -495,14 +495,10 @@ mod tests {
             ],
         );
 
-        // block 1 ends where the metaindex starts, and the metaindex offset is the
-        // first 8 bytes of the 40 byte footer. flipping block 1's last byte breaks its
-        // checksum
+        // block 0 is 54 bytes of records, 8 of offsets, and an 8 byte trailer, so block 1
+        // starts at 70. flipping its first byte breaks its checksum
         let mut bytes = std::fs::read(&path).unwrap();
-        let footer_start = bytes.len() - 40;
-        let metaindex_offset =
-            u64::from_le_bytes(bytes[footer_start..footer_start + 8].try_into().unwrap());
-        bytes[metaindex_offset as usize - 1] ^= 0xff;
+        bytes[70] ^= 0xff;
         std::fs::write(&path, bytes).unwrap();
 
         let mem = vec_source(vec![rec(b"watermelon", 9, val(b"green"))]);

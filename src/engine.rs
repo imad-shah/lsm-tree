@@ -1228,16 +1228,10 @@ mod tests {
             .unwrap()
     }
 
-    /// Flips the last byte of the table's last data block, which breaks its checksum
-    ///
-    /// The last data block ends where the metaindex starts, and the metaindex offset is
-    /// the first 8 bytes of the 40 byte footer
-    fn corrupt_last_data_block(path: &Path) {
+    /// Flips the first byte of the table's first data block, which breaks its checksum
+    fn corrupt_first_data_block(path: &Path) {
         let mut bytes = fs::read(path).unwrap();
-        let footer_start = bytes.len() - 40;
-        let metaindex_offset =
-            u64::from_le_bytes(bytes[footer_start..footer_start + 8].try_into().unwrap());
-        bytes[metaindex_offset as usize - 1] ^= 0xff;
+        bytes[0] ^= 0xff;
         fs::write(path, bytes).unwrap();
     }
 
@@ -1406,7 +1400,7 @@ mod tests {
         eng.flush().unwrap();
         eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
-        corrupt_last_data_block(&table(&dir, 3));
+        corrupt_first_data_block(&table(&dir, 3));
 
         assert!(matches!(
             eng.get(b"apple"),
@@ -1464,7 +1458,7 @@ mod tests {
         eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
         eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
-        corrupt_last_data_block(&table(&dir, 3));
+        corrupt_first_data_block(&table(&dir, 3));
 
         let mut scan = eng.scan();
         assert!(matches!(
@@ -1966,7 +1960,7 @@ mod tests {
         eng.flush().unwrap();
         eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
         eng.flush().unwrap();
-        corrupt_last_data_block(&table(&dir, 3));
+        corrupt_first_data_block(&table(&dir, 3));
 
         let err = eng.compact_all(2).unwrap_err();
         assert!(
