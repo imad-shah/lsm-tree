@@ -30,6 +30,9 @@
 /// [`FormatError::BadMagic`]
 pub(crate) const MAGIC: &[u8; 8] = b"LSMTBL01";
 
+/// Metaindex key of the bloom filter's handle
+pub(crate) const BLOOM_FILTER_KEY: &[u8] = b"filter.bloom";
+
 /// Errors from decoding a handle or footer
 #[derive(Debug)]
 pub(crate) enum FormatError {
@@ -87,8 +90,7 @@ impl BlockHandle {
 /// [`MAGIC`] at the end checks that the file is an SSTable
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Footer {
-    /// Placeholder for now. It will point at the bloom filter block, and maybe others
-    /// later
+    /// Points at the metaindex block, which says where the bloom filter is
     pub(crate) metaindex: BlockHandle,
     /// Points at the index block, which says where each data block starts and ends
     pub(crate) index: BlockHandle,

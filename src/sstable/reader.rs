@@ -68,8 +68,8 @@ impl From<BlockError> for SsTableReaderError {
 pub(crate) struct SsTableReader {
     /// Opened read only in `open` and kept open, so every block read goes through it
     file: File,
-    /// Where the data blocks end, which is where the metaindex starts. Every data block
-    /// handle has to end at or before this
+    /// Where the metaindex starts. The data blocks and the filter come before it, so every
+    /// data block handle has to end at or before this
     data_end: u64,
     /// The index block, one record per data block. Read once in `open` and searched by
     /// every `get`, so it never comes off disk again
@@ -82,7 +82,7 @@ impl SsTableReader {
     /// The footer goes first, since it's always the last 40 bytes. Its handles say
     /// where the metaindex and index blocks are. Both go through
     /// [`SsTableReader::read_block`], which checks their checksums. The metaindex is
-    /// dropped since it's empty for now, and the index is kept
+    /// dropped since the filter isn't used yet, and the index is kept
     ///
     /// Data blocks aren't read here. A corrupt data block only shows up when `get` or
     /// the iterator reaches it
@@ -143,7 +143,7 @@ impl SsTableReader {
         }
         Ok(Self {
             file: f,
-            // the data blocks fill the file from 0 up to the metaindex
+            // the data blocks and the filter fill the file from 0 up to the metaindex
             data_end: footer.metaindex.offset,
             index,
         })

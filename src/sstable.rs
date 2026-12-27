@@ -3,27 +3,42 @@
 //! Every part is written back to back:
 //!
 //! ```text
-//! ┌──────────────┬─────┬──────────────┬─────────────────┬─────────────┬────────┐
-//! │ data block 0 │ ... │ data block n │ metaindex block │ index block │ footer │
-//! └──────────────┴─────┴──────────────┴─────────────────┴─────────────┴────────┘
+//! ┌──────────────┬─────┬──────────────┬──────────────┬─────────────────┬─────────────┬────────┐
+//! │ data block 0 │ ... │ data block n │ bloom filter │ metaindex block │ index block │ footer │
+//! └──────────────┴─────┴──────────────┴──────────────┴─────────────────┴─────────────┴────────┘
 //! ```
 //!
 //! The footer is always the last 40 bytes, so a reader starts there. Its two handles
-//! point at the metaindex & index blocks, and each index record points at one data
-//! block
+//! point at the metaindex & index blocks. Each index record points at one data block, and
+//! the one metaindex record points at the bloom filter
 //!
-//! Example with two data blocks, data block 0 is 4100 bytes ending at `fig`
+//! Example with 200 user keys in two data blocks, data block 0 is 4100 bytes ending at `fig`
 //! and data block 1 is 1900 bytes ending at `pear`:
 //!
 //! ```text
 //! offset  size  part
 //! 0       4100  data block 0
 //! 4100    1900  data block 1
-//! 6000    8     metaindex block, no records yet so just n + checksum = 8b
-//! 6008    89    index block
-//! 6097    40    footer
+//! 6000    261   bloom filter
+//! 6261    57    metaindex block
+//! 6318    89    index block
+//! 6407    40    footer
 //!
-//! total file size: 6137
+//! total file size: 6447
+//! ```
+//!
+//! Calculating the bloom filter:
+//! Each key gets 10 bits, so 200 keys need 2000 bits. That rounds up to 4 lines of 64 bytes,
+//! plus a 5 byte trailer = 261
+//!
+//! Calculating the metaindex block:
+//!
+//! ```text
+//! filter.bloom -> (6000, 261)    17 + 12 + 16 = 45
+//! offsets     1 record x 4 bytes              =  4
+//! n                                           =  4
+//! checksum                                    =  4
+//!                                               57 bytes total
 //! ```
 //!
 //! Calculating the index block:
@@ -40,11 +55,12 @@
 //!                                              89 bytes total
 //! ```
 //!
-//! The footer holds the metaindex handle `(6000, 8)`, the index handle `(6008, 89)`, and
+//! The footer holds the metaindex handle `(6261, 57)`, the index handle `(6318, 89)`, and
 //! the magic
 //!
 //! - [`block`]: the format every block uses, sorted records then offsets and a checksum
 //! - [`format`](mod@format): byte layout of block handles and the footer
+//! - [`bloom_filter`]: tells a lookup when a key can't be in the table
 //! - [`builder`]: writes a table
 //! - [`reader`]: opens a table for point lookups and in-order iteration
 

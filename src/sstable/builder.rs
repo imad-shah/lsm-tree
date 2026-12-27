@@ -13,13 +13,17 @@
 //! for the first key `>=` the one it wants. That data block is the only one that can
 //! hold it
 //!
-//! The metaindex block is empty for now. The [`Footer`] at the end points at the
-//! metaindex and index blocks
+//! Every user key also goes into a [`bloom_filter`](super::bloom_filter), which is written
+//! after the last data block. The metaindex block has one record, [`BLOOM_FILTER_KEY`] mapped
+//! to the filter's handle
+//!
+//! The [`Footer`] at the end points at the metaindex and index blocks
 
 use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
 use crate::sstable::block::{BlockBuilder, BlockError};
-use crate::sstable::format::{BlockHandle, Footer};
+use crate::sstable::bloom_filter::FilterBuilder;
+use crate::sstable::format::{BLOOM_FILTER_KEY, BlockHandle, Footer};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -68,6 +72,8 @@ pub(crate) struct SsTableBuilder {
     /// Gets one record per data block written, the block's last key mapped to its
     /// encoded [`BlockHandle`]
     index_block: BlockBuilder,
+    /// Collects every user key added, tombstones included
+    filter: FilterBuilder,
     /// Last key added. Becomes the index key when a data block is cut, and the table's
     /// largest key in `finish`
     last_key: Option<InternalKey>,
@@ -101,6 +107,7 @@ impl SsTableBuilder {
             data_block: BlockBuilder::new(),
             block_size_target,
             index_block: BlockBuilder::new(),
+            filter: FilterBuilder::new(),
             last_key: None,
             smallest: None,
             min_seq: SeqNum::MAX,
@@ -124,6 +131,7 @@ impl SsTableBuilder {
             debug_assert!(key > last_key, "keys must be added in ascending order");
         }
         self.data_block.add(key, entry)?;
+        self.filter.add(&key.user_key);
         if self.smallest.is_none() {
             self.smallest = Some(key.clone());
         }
@@ -140,8 +148,8 @@ impl SsTableBuilder {
 
     /// Writes all records added so far and returns a summary of the table
     ///
-    /// After any leftover data block, this writes the metaindex block, the index block,
-    /// and the footer, then syncs the file
+    /// After any leftover data block, this writes the bloom filter, the metaindex block, the
+    /// index block, and the footer, then syncs the file
     ///
     /// # Errors
     ///
@@ -159,9 +167,21 @@ impl SsTableBuilder {
             self.cut_data_block()?;
         }
 
-        // the metaindex has no records yet, so it's an empty block of just n and the
-        // checksum (8 bytes). the bloom filter goes here later
-        let metaindex_block = BlockBuilder::new();
+        // the filter already ends with its own checksum, so it's written as is instead of
+        // through a BlockBuilder
+        let filter = std::mem::take(&mut self.filter);
+        let filter_bytes = filter.finish();
+        let filter_handle = self.append(&filter_bytes)?;
+
+        // the metaindex says where the filter landed
+        let key = InternalKey {
+            user_key: BLOOM_FILTER_KEY.to_vec(),
+            seq: 0,
+        };
+        let entry = Entry::Value(filter_handle.encode().to_vec());
+
+        let mut metaindex_block = BlockBuilder::new();
+        metaindex_block.add(&key, &entry)?;
         let metaindex_bytes = metaindex_block.finish()?;
         let metaindex_handle = self.append(&metaindex_bytes)?;
 
@@ -197,8 +217,8 @@ impl SsTableBuilder {
     /// when to stop adding to this one and start a new one
     ///
     /// It's an estimate because it leaves out the current block's offsets and trailer,
-    /// the metaindex, the index, and the footer. That's fine, because compaction only
-    /// needs to know roughly how big the file is getting to decide when to start the
+    /// the filter, the metaindex, the index, and the footer. That's fine, because compaction
+    /// only needs to know roughly how big the file is getting to decide when to start the
     /// next one
     pub(crate) fn estimated_size(&self) -> u64 {
         self.offset + self.data_block.records_size() as u64
@@ -264,6 +284,7 @@ mod tests {
 
     use super::*;
     use crate::sstable::block::Block;
+    use crate::sstable::bloom_filter::Filter;
     use crate::test_util::{ikey, val};
     use tempfile::tempdir;
 
@@ -273,19 +294,25 @@ mod tests {
         index_keys: Vec<InternalKey>,
         /// Each data block's records, in order
         blocks: Vec<Vec<(InternalKey, Entry)>>,
+        /// The filter's encoded bytes
+        filter: Vec<u8>,
     }
 
-    /// Slices the block `handle` points at out of the file and decodes it
-    fn read_block(bytes: &[u8], handle: BlockHandle) -> Block {
+    /// The bytes `handle` points at
+    fn slice(bytes: &[u8], handle: BlockHandle) -> Vec<u8> {
         let start = handle.offset as usize;
-        let end = start + handle.size as usize;
-        Block::decode(bytes[start..end].to_vec()).unwrap()
+        bytes[start..start + handle.size as usize].to_vec()
+    }
+
+    /// Decodes the block `handle` points at
+    fn read_block(bytes: &[u8], handle: BlockHandle) -> Block {
+        Block::decode(slice(bytes, handle)).unwrap()
     }
 
     /// Builds a table from `records` and reads it back
     ///
-    /// Also checks what every table must satisfy. The data blocks, metaindex, index, and
-    /// footer sit back to back in that order and fill the file. No data block is empty,
+    /// Also checks what every table must satisfy. The data blocks, filter, metaindex, index,
+    /// and footer sit back to back in that order and fill the file. No data block is empty,
     /// each index key is its block's last key, and the records come back exactly once,
     /// in order
     fn build_and_parse(target: usize, records: &[(InternalKey, Entry)]) -> (SsTableMeta, Parsed) {
@@ -307,6 +334,7 @@ mod tests {
         let mut parsed = Parsed {
             index_keys: Vec::new(),
             blocks: Vec::new(),
+            filter: Vec::new(),
         };
         // the first data block starts at 0 and each next one starts where the last ended
         let mut next_offset = 0;
@@ -332,8 +360,21 @@ mod tests {
             parsed.blocks.push(block);
         }
 
-        assert_eq!(footer.metaindex.offset, next_offset);
-        assert_eq!(read_block(&bytes, footer.metaindex).len(), 0);
+        let metaindex = read_block(&bytes, footer.metaindex);
+        assert_eq!(metaindex.len(), 1, "metaindex should only hold the filter");
+        let filter_record = metaindex.record_at(0).unwrap();
+        assert_eq!(filter_record.key, ikey(BLOOM_FILTER_KEY, 0));
+        let Entry::Value(v) = filter_record.entry else {
+            panic!("metaindex entry should hold an encoded handle");
+        };
+        let filter_handle = BlockHandle::decode(&v).unwrap();
+        assert_eq!(filter_handle.offset, next_offset);
+        assert_eq!(
+            footer.metaindex.offset,
+            filter_handle.offset + filter_handle.size
+        );
+        parsed.filter = slice(&bytes, filter_handle);
+
         assert_eq!(
             footer.index.offset,
             footer.metaindex.offset + footer.metaindex.size
@@ -507,6 +548,46 @@ mod tests {
         assert_eq!(parsed.blocks.len(), 2);
         assert_eq!(meta.smallest, ikey(b"", 2));
         assert_eq!(meta.largest, ikey(&[0x00, 0xff], 3));
+    }
+
+    #[test]
+    fn filter_has_the_keys_of_every_block() {
+        let records: Vec<_> = (0..1000)
+            .map(|i| (ikey(format!("k{i:03}").as_bytes(), 1), val(b"v")))
+            .collect();
+        let (_, parsed) = build_and_parse(64, &records);
+        assert!(parsed.blocks.len() > 100);
+
+        let filter = Filter::decode(parsed.filter).unwrap();
+        for (key, _) in &records {
+            assert!(filter.may_contain(&key.user_key), "{key:?}");
+        }
+        let wrong = (0..1000)
+            .filter(|i| filter.may_contain(format!("x{i:03}").as_bytes()))
+            .count();
+        assert!(wrong < 50, "{wrong} of 1000");
+    }
+
+    #[test]
+    fn filter_has_tombstones() {
+        let records = vec![
+            (ikey(b"apple", 1), val(b"red")),
+            (ikey(b"banana", 2), Entry::Tombstone),
+        ];
+        let (_, parsed) = build_and_parse(4096, &records);
+        let filter = Filter::decode(parsed.filter).unwrap();
+        assert!(filter.may_contain(b"banana"));
+    }
+
+    #[test]
+    fn filter_counts_versions_of_one_key_once() {
+        let versions: Vec<_> = (1..=100)
+            .rev()
+            .map(|seq| (ikey(b"apple", seq), val(b"red")))
+            .collect();
+        let (_, many) = build_and_parse(64, &versions);
+        let (_, one) = build_and_parse(64, &versions[..1]);
+        assert_eq!(many.filter, one.filter);
     }
 
     #[test]
