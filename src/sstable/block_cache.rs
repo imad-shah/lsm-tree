@@ -30,10 +30,18 @@
 //! Evicting a block leaves its slot empty and adds the slot to `free`, and the next insert
 //! takes it from there. So `nodes` only grows to the most blocks held at once, and every slot
 //! is either in `map` or in `free`
+//!
+//! [`BlockCache`] is what the rest of the engine uses. It splits its capacity over several
+//! shards, each behind its own lock, and a hash of the block's key picks the shard. So two
+//! threads only wait on each other when they want the same shard at the same time
 
 use crate::sstable::block::Block;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// How many shards the engine splits its cache into
+pub(crate) const NUM_SHARDS: usize = 16;
 
 /// Says which block this is, across every table in the data folder
 ///
@@ -44,6 +52,72 @@ pub(crate) struct BlockKey {
     pub(crate) file_number: u64,
     /// Where the block starts in that file
     pub(crate) offset: u64,
+}
+
+/// A block cache that many threads can share
+///
+/// Every method takes `&self`, since each shard's [`Mutex`] makes sure only one thread changes
+/// it at a time
+///
+/// A lock is only held while a shard looks up or adds a block. On a miss the caller reads the
+/// block with no lock held, then calls [`BlockCache::insert`]
+pub(crate) struct BlockCache {
+    /// A block always goes to the same shard, picked by [`BlockCache::shard_index`]
+    shards: Vec<Mutex<Shard>>,
+}
+
+impl BlockCache {
+    /// An empty cache that holds up to `capacity` bytes of blocks, split evenly over
+    /// `num_shards` shards
+    ///
+    /// A block bigger than an entire shard is not cached, and with a capacity of 0, nothing is.
+    ///
+    /// Panics if `num_shards` is 0
+    pub(crate) fn new(capacity: usize, num_shards: usize) -> Self {
+        let shard_capacity = capacity / num_shards;
+        let shards: Vec<_> = (0..num_shards)
+            .map(|_| Mutex::new(Shard::new(shard_capacity)))
+            .collect();
+        Self { shards }
+    }
+
+    /// Returns the block at `key` and makes it the most recently used in its shard
+    ///
+    /// `None` means it isn't cached, so the caller has to read it
+    pub(crate) fn get(&self, key: &BlockKey) -> Option<Arc<Block>> {
+        self.lock_shard(key).get(key)
+    }
+
+    /// Adds a block to its shard, evicting old ones from that shard until it fits
+    ///
+    /// If two threads miss on the same block and both insert it, the first one stays
+    pub(crate) fn insert(&self, key: BlockKey, block: Arc<Block>) {
+        self.lock_shard(&key).insert(key, block)
+    }
+
+    /// Picks the shard for `key`, from 0 up to the number of shards
+    ///
+    /// The hash is needed because offsets aren't random. If every offset was a multiple of 16,
+    /// then `offset % 16` would put every block in shard 0
+    fn shard_index(&self, key: &BlockKey) -> usize {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let hash = hasher.finish();
+        (hash % self.shards.len() as u64) as usize
+    }
+
+    /// Waits until the shard for `key` is free, then locks it
+    ///
+    /// The guard works like a `&mut Shard`, and the shard unlocks when it's dropped. Asking for
+    /// the same shard again while holding its guard waits forever
+    ///
+    /// Panics if another thread panicked while holding the lock, which
+    /// [poisons](std::sync::poison) it. The links could be half changed, so the shard can't be
+    /// trusted anymore.
+    fn lock_shard(&self, key: &BlockKey) -> MutexGuard<'_, Shard> {
+        let index = self.shard_index(key);
+        self.shards[index].lock().expect("mutex is poisoned")
+    }
 }
 
 /// One slot in [`Shard::nodes`]
@@ -201,6 +275,8 @@ mod tests {
     use crate::sstable::block::BlockBuilder;
     use crate::test_util::{ikey, val};
     use std::collections::HashSet;
+    use std::sync::Barrier;
+    use std::thread;
 
     /// Shorthand for a [`BlockKey`]
     fn key(file_number: u64, offset: u64) -> BlockKey {
@@ -432,6 +508,12 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "divide by zero")]
+    fn a_cache_needs_at_least_one_shard() {
+        BlockCache::new(1600, 0);
+    }
+
+    #[test]
     fn inserting_a_cached_key_keeps_the_first_block_and_moves_it_to_the_front() {
         let mut shard = full_shard();
         let first = shard.get(&key(1, 1)).unwrap();
@@ -482,5 +564,148 @@ mod tests {
         for capacity in [0, 100, 1000, 4096, 10_000] {
             check_random_operations(capacity, 12345678);
         }
+    }
+
+    /// Runs [`order`]'s checks on every shard, then returns how many blocks each one holds
+    fn blocks_per_shard(cache: &BlockCache) -> Vec<usize> {
+        cache
+            .shards
+            .iter()
+            .map(|shard| order(&shard.lock().unwrap()).len())
+            .collect()
+    }
+
+    #[test]
+    fn the_cache_can_be_shared_between_threads() {
+        fn assert_shareable<T: Send + Sync>() {}
+        assert_shareable::<BlockCache>();
+    }
+
+    #[test]
+    fn the_capacity_is_split_over_the_shards() {
+        // 1000 doesn't divide evenly by 16. rounding up would go over it
+        for (capacity, num_shards, each) in [(1600, 16, 100), (1000, 16, 62), (300, 1, 300)] {
+            let cache = BlockCache::new(capacity, num_shards);
+            assert_eq!(cache.shards.len(), num_shards);
+            for shard in &cache.shards {
+                assert_eq!(shard.lock().unwrap().capacity, each);
+            }
+        }
+    }
+
+    #[test]
+    fn every_block_is_found_again_no_matter_its_shard() {
+        let cache = BlockCache::new(1 << 20, NUM_SHARDS);
+        let blocks: Vec<_> = (0..200)
+            .map(|i| (key(i % 7, i * 4100), block(100)))
+            .collect();
+        for (key, block) in &blocks {
+            assert!(cache.get(key).is_none());
+            cache.insert(*key, Arc::clone(block));
+        }
+        for (key, block) in &blocks {
+            assert!(Arc::ptr_eq(&cache.get(key).unwrap(), block), "{key:?}");
+        }
+        assert_eq!(blocks_per_shard(&cache).iter().sum::<usize>(), 200);
+    }
+
+    #[test]
+    fn blocks_spread_evenly_over_the_shards() {
+        // 1600 blocks each, so 100 per shard on average
+        let one_file = (0..1600).map(|i| key(1, i * 4100)).collect();
+        let many_files = (0..1600).map(|i| key(i, 0)).collect();
+        // every offset is a multiple of 16, so the offset alone would pick shard 0
+        let aligned = (0..1600).map(|i| key(i % 10, i * 4096)).collect();
+
+        let cases: [(&str, Vec<BlockKey>); 3] = [
+            ("one file", one_file),
+            ("many files", many_files),
+            ("aligned", aligned),
+        ];
+        let cached = block(100);
+        for (name, keys) in cases {
+            let cache = BlockCache::new(1 << 24, NUM_SHARDS);
+            for key in keys {
+                cache.insert(key, Arc::clone(&cached));
+            }
+            for (shard, count) in blocks_per_shard(&cache).into_iter().enumerate() {
+                assert!(
+                    (50..=150).contains(&count),
+                    "{name}: shard {shard} has {count} blocks"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_shard_only_evicts_its_own_blocks() {
+        // room for one block per shard
+        let cache = BlockCache::new(1600, NUM_SHARDS);
+        let mut newest = vec![None; NUM_SHARDS];
+        for i in 0..500 {
+            let key = key(1, i * 4100);
+            cache.insert(key, block(100));
+            newest[cache.shard_index(&key)] = Some(key);
+        }
+        for (shard, want) in cache.shards.iter().zip(newest) {
+            assert_eq!(order(&shard.lock().unwrap()), [want.unwrap()]);
+        }
+    }
+
+    #[test]
+    fn a_block_has_to_fit_in_one_shard() {
+        let cache = BlockCache::new(1600, NUM_SHARDS);
+        cache.insert(key(1, 0), block(101));
+        assert!(cache.get(&key(1, 0)).is_none());
+        cache.insert(key(1, 0), block(100));
+        assert!(cache.get(&key(1, 0)).is_some());
+    }
+
+    #[test]
+    fn threads_inserting_the_same_block_cache_it_once() {
+        const THREADS: usize = 8;
+        let cache = BlockCache::new(1600, 1);
+        // makes every thread start at the same moment
+        let barrier = Barrier::new(THREADS);
+        thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    let mine = block(100);
+                    barrier.wait();
+                    cache.insert(key(1, 0), mine);
+                });
+            }
+        });
+        assert_eq!(blocks_per_shard(&cache), [1]);
+        assert_eq!(cache.shards[0].lock().unwrap().used, 100);
+    }
+
+    /// Eight threads get and insert the same 64 blocks, with room for about a quarter of them,
+    /// so there are hits, misses and evictions the whole time
+    #[test]
+    fn threads_always_get_the_block_they_asked_for() {
+        // block i is 100 + i bytes, so its size says which one it is
+        let blocks: Vec<_> = (0..64)
+            .map(|i| (key(i % 3, i * 4100), block(100 + i as usize)))
+            .collect();
+        let cache = BlockCache::new(2400, 4);
+
+        thread::scope(|s| {
+            for thread in 0..8 {
+                let (cache, blocks) = (&cache, &blocks);
+                s.spawn(move || {
+                    for step in 0..5_000 {
+                        // each thread goes through the blocks in its own order
+                        let (key, block) = &blocks[(step * (2 * thread + 1) + thread) % 64];
+                        match cache.get(key) {
+                            Some(got) => assert_eq!(got.size(), block.size(), "{key:?}"),
+                            None => cache.insert(*key, Arc::clone(block)),
+                        }
+                    }
+                });
+            }
+        });
+        // also checks the links, `map`, `free` and `used` of every shard
+        assert!(blocks_per_shard(&cache).iter().sum::<usize>() > 0);
     }
 }
