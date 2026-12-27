@@ -203,6 +203,11 @@ impl Block {
         self.n
     }
 
+    /// Size of the whole block in bytes, records through checksum
+    pub(crate) fn size(&self) -> usize {
+        self.data.len()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.n == 0
     }
