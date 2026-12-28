@@ -1,6 +1,7 @@
 use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
-use skip_list::SkipList;
+// use skip_list::SkipList;
+use std::collections::BTreeMap;
 
 mod skip_list;
 
@@ -17,7 +18,8 @@ const RECORD_OVERHEAD: usize = size_of::<InternalKey>() + size_of::<Entry>();
 /// versions of the same key in older SSTables
 #[derive(Default)]
 pub(crate) struct MemTable {
-    store: SkipList,
+    // store: SkipList,
+    store: BTreeMap<InternalKey, Entry>,
     size: usize,
 }
 
@@ -33,7 +35,16 @@ impl MemTable {
     /// - `None`: this memtable has no version of `key` at or before `read_seq`
     ///   (an older SSTable might)
     pub(crate) fn get(&self, key: &[u8], read_seq: SeqNum) -> Option<&Entry> {
-        self.store.get(key, read_seq)
+        // self.store.get(key, read_seq)
+        self.store
+            .range(
+                InternalKey {
+                    user_key: key.to_vec(),
+                    seq: read_seq,
+                }..,
+            )
+            .next()
+            .and_then(|(k, v)| (k.user_key == key).then_some(v))
     }
 
     pub(crate) fn put(&mut self, key: Vec<u8>, seq: SeqNum, value: Vec<u8>) {
