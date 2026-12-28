@@ -141,6 +141,7 @@ pub(crate) fn encode(key: &InternalKey, entry: &Entry) -> Result<Vec<u8>, TryFro
 /// - `Err(TruncatedPayload)`: the header promises more bytes than `input` has
 ///
 /// Bytes after the first record are ignored
+#[inline]
 pub(crate) fn decode_ref(input: &[u8]) -> Result<Option<(RecordRef<'_>, usize)>, DecodeError> {
     let Some(Header {
         kind,
