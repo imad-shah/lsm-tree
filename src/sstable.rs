@@ -60,6 +60,7 @@
 //!
 //! - [`block`]: the format every block uses, sorted records then offsets and a checksum
 //! - [`format`](mod@format): byte layout of block handles and the footer
+//! - [`block_cache`]: keeps recently used data blocks in memory, shared by every table
 //! - [`bloom_filter`]: tells a lookup when a key can't be in the table
 //! - [`builder`]: writes a table
 //! - [`reader`]: opens a table for point lookups and in-order iteration

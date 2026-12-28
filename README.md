@@ -44,12 +44,13 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     ├── sstable.rs     # writes and reads sorted on-disk tables
     ├── sstable/
     │   ├── block.rs         # sorted records + offsets + checksum
+    │   ├── block_cache.rs   # keeps recently used data blocks in memory, shared by every table
     │   ├── bloom_filter.rs  # tells a lookup when a key can't be in the table
     │   ├── builder.rs       # writes records into data blocks, then bloom filter, index, and footer
     │   ├── format.rs        # block handle and footer encoding
     │   └── reader.rs        # opens a table, point lookups, and block-by-block iteration
     │
-    ├── test_util.rs   # shared test helpers for building keys, entries, records, and logs
+    ├── test_util.rs   # shared test helpers for building keys, entries, records, and logs, and opening tables
     └── visible.rs     # picks the version of each key visible at a sequence number
 ```
 
