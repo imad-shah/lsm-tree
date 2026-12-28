@@ -16,7 +16,11 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     ├── lib.rs
     ├── checksum.rs
     ├── codec.rs
+    │
     ├── disk.rs
+    ├── disk/
+    │   ├── crash.rs
+    │   └── recorder.rs
     │
     ├── engine.rs
     ├── engine/
