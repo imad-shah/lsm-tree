@@ -36,6 +36,11 @@ pub(crate) enum Lost {
     Unsynced,
     /// Every byte that wasn't synced, but all the names are kept
     UnsyncedBytes,
+    /// Everything that wasn't synced, except that deleted files stay deleted
+    ///
+    /// The disk can save name changes in any order, so a delete can last when an earlier rename
+    /// doesn't
+    UnsyncedExceptDeletes,
 }
 
 /// The contents of one file
@@ -107,16 +112,22 @@ impl DiskState {
     /// The files left after a crash that loses `lost`, by name
     pub(crate) fn after_crash(&self, lost: Lost) -> BTreeMap<PathBuf, Vec<u8>> {
         let names = match lost {
-            Lost::Unsynced => &self.synced_names,
+            Lost::Unsynced | Lost::UnsyncedExceptDeletes => &self.synced_names,
             Lost::Nothing | Lost::UnsyncedBytes => &self.names,
         };
         names
             .iter()
+            // a name that's gone from `names` was deleted, or renamed to something else
+            .filter(|(path, _)| {
+                lost != Lost::UnsyncedExceptDeletes || self.names.contains_key(*path)
+            })
             .map(|(path, file_pos)| {
                 let file = &self.files[*file_pos];
                 let len = match lost {
                     Lost::Nothing => file.bytes.len(),
-                    Lost::Unsynced | Lost::UnsyncedBytes => file.synced_len,
+                    Lost::Unsynced | Lost::UnsyncedBytes | Lost::UnsyncedExceptDeletes => {
+                        file.synced_len
+                    }
                 };
                 let bytes = file.bytes[..len].to_vec();
                 (path.clone(), bytes)
@@ -291,6 +302,27 @@ mod tests {
         check(&ops, &[], &[("apple", "red")], &[]);
         ops.push(sync_folder());
         check(&ops, &[], &[], &[]);
+    }
+
+    #[test]
+    fn a_delete_can_last_when_an_earlier_rename_does_not() {
+        let mut disk = DiskState::new();
+        for op in [
+            create("fruit"),
+            write("fruit", "old"),
+            sync("fruit"),
+            create("extra"),
+            sync_folder(),
+            create("temp"),
+            write("temp", "new"),
+            sync("temp"),
+            rename("temp", "fruit"),
+            remove("extra"),
+        ] {
+            disk.apply(&op);
+        }
+        let want = BTreeMap::from([("fruit".into(), b"old".to_vec())]);
+        assert_eq!(disk.after_crash(Lost::UnsyncedExceptDeletes), want);
     }
 
     #[test]

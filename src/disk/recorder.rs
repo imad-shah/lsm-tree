@@ -13,7 +13,8 @@
 //! Changes made by other threads aren't in it.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 /// One change to the disk
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,21 @@ pub(crate) enum DiskOp {
     Remove(PathBuf),
     /// The names in the folder were synced
     SyncDir(PathBuf),
+}
+
+/// Shows only file names, like `write 000002.wal`. A folder sync is `sync folder`
+impl fmt::Display for DiskOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
+        match self {
+            Self::Create(path) => write!(f, "create {}", name(path)),
+            Self::Write { path, .. } => write!(f, "write {}", name(path)),
+            Self::SyncFile(path) => write!(f, "sync {}", name(path)),
+            Self::Rename { from, to } => write!(f, "rename {} {}", name(from), name(to)),
+            Self::Remove(path) => write!(f, "remove {}", name(path)),
+            Self::SyncDir(_) => write!(f, "sync folder"),
+        }
+    }
 }
 
 thread_local! {
@@ -69,21 +85,7 @@ mod tests {
     use super::*;
     use crate::disk::{self, DiskFile};
     use crate::engine::Engine;
-    use std::path::Path;
     use tempfile::tempdir;
-
-    /// `op` as short text with only file names, and `folder` for a folder sync
-    fn describe(op: &DiskOp) -> String {
-        let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
-        match op {
-            DiskOp::Create(path) => format!("create {}", name(path)),
-            DiskOp::Write { path, .. } => format!("write {}", name(path)),
-            DiskOp::SyncFile(path) => format!("sync {}", name(path)),
-            DiskOp::Rename { from, to } => format!("rename {} {}", name(from), name(to)),
-            DiskOp::Remove(path) => format!("remove {}", name(path)),
-            DiskOp::SyncDir(_) => "sync folder".to_owned(),
-        }
-    }
 
     #[test]
     fn every_kind_of_change_is_recorded_in_order() {
@@ -189,12 +191,12 @@ mod tests {
 
         let ((), put) = recording(|| engine.put(b"fig".to_vec(), b"purple".to_vec()).unwrap());
         assert_eq!(
-            put.iter().map(describe).collect::<Vec<_>>(),
+            put.iter().map(DiskOp::to_string).collect::<Vec<_>>(),
             ["write 000002.wal", "sync 000002.wal"]
         );
 
         let (_, flush) = recording(|| engine.flush().unwrap());
-        let mut steps: Vec<_> = flush.iter().map(describe).collect();
+        let mut steps: Vec<_> = flush.iter().map(DiskOp::to_string).collect();
         // a table takes several writes in a row
         steps.dedup();
         assert_eq!(
