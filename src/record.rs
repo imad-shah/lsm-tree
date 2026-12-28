@@ -26,7 +26,7 @@
 //! `seq` is a `u64` and both lengths are `u32`s
 use crate::codec::{self, Truncated};
 use crate::entry::{Entry, KIND_TOMBSTONE, KIND_VALUE};
-use crate::keys::{InternalKey, SeqNum};
+use crate::keys::{InternalKey, InternalKeyRef, SeqNum};
 use std::num::TryFromIntError;
 
 /// Size of the record header
@@ -52,6 +52,26 @@ pub(crate) enum DecodeError {
 pub(crate) struct Record {
     pub(crate) key: InternalKey,
     pub(crate) entry: Entry,
+}
+
+/// A [`Record`] that borrows its bytes from the input it was decoded from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordRef<'a> {
+    pub(crate) key: InternalKeyRef<'a>,
+    /// The value's bytes, or `None` for a tombstone
+    pub(crate) value: Option<&'a [u8]>,
+}
+
+impl RecordRef<'_> {
+    /// Copies the borrowed bytes into a record that owns them
+    pub(crate) fn to_record(self) -> Record {
+        let key = self.key.to_key();
+        let entry = match self.value {
+            Some(bytes) => Entry::Value(bytes.to_vec()),
+            None => Entry::Tombstone,
+        };
+        Record { key, entry }
+    }
 }
 
 /// The fixed-size fields at the start of every record
@@ -106,7 +126,9 @@ pub(crate) fn encode(key: &InternalKey, entry: &Entry) -> Result<Vec<u8>, TryFro
     Ok(res)
 }
 
-/// Decodes one record from the start of `input`
+/// Decodes one record from the start of `input` without copying its key or value
+///
+/// The record borrows them from `input`, so it can't outlive it
 ///
 /// Returns:
 /// - `Ok(Some((record, consumed)))`: a full record was read, `consumed` is the number
@@ -119,7 +141,7 @@ pub(crate) fn encode(key: &InternalKey, entry: &Entry) -> Result<Vec<u8>, TryFro
 /// - `Err(TruncatedPayload)`: the header promises more bytes than `input` has
 ///
 /// Bytes after the first record are ignored
-pub(crate) fn decode(input: &[u8]) -> Result<Option<(Record, usize)>, DecodeError> {
+pub(crate) fn decode_ref(input: &[u8]) -> Result<Option<(RecordRef<'_>, usize)>, DecodeError> {
     let Some(Header {
         kind,
         seq,
@@ -152,18 +174,24 @@ pub(crate) fn decode(input: &[u8]) -> Result<Option<(Record, usize)>, DecodeErro
     if value_end > input.len() {
         return Err(DecodeError::TruncatedPayload);
     }
-    let entry = if is_tombstone {
-        Entry::Tombstone
+    let value = if is_tombstone {
+        None
     } else {
-        Entry::Value(input[key_end..value_end].to_vec())
+        Some(&input[key_end..value_end])
     };
-    let key = InternalKey {
-        user_key: input[HEADER_SIZE..key_end].to_vec(),
+    let key = InternalKeyRef {
+        user_key: &input[HEADER_SIZE..key_end],
         seq,
     };
-    let record = Record { key, entry };
-
+    let record = RecordRef { key, value };
     Ok(Some((record, value_end)))
+}
+
+/// Decodes one record from the start of `input`
+///
+/// Same as [`decode_ref`], but the record gets its own copy of the key and value
+pub(crate) fn decode(input: &[u8]) -> Result<Option<(Record, usize)>, DecodeError> {
+    Ok(decode_ref(input)?.map(|(record, consumed)| (record.to_record(), consumed)))
 }
 
 fn decode_header(mut input: &[u8]) -> Result<Option<Header>, DecodeError> {
@@ -178,7 +206,7 @@ fn decode_header(mut input: &[u8]) -> Result<Option<Header>, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{ikey, val};
+    use crate::test_util::{ikey, rec, val};
 
     #[test]
     fn encode_writes_kind_seq_and_lengths_before_key_and_value() {
@@ -661,5 +689,67 @@ mod tests {
             0x61, 0x70, // 2 bytes of key
         ];
         assert_eq!(decode(input), Err(DecodeError::TruncatedPayload));
+    }
+
+    #[test]
+    fn decode_ref_points_into_the_input() {
+        let input = encode(&ikey(b"apple", 1), &val(b"red")).unwrap();
+        let (record, consumed) = decode_ref(&input).unwrap().unwrap();
+
+        assert_eq!(consumed, 25);
+        assert_eq!(record.key.seq, 1);
+        assert_eq!(record.key.user_key, b"apple");
+        assert_eq!(record.value, Some(b"red".as_slice()));
+        // same addresses, so nothing was copied
+        assert_eq!(record.key.user_key.as_ptr(), input[17..].as_ptr());
+        assert_eq!(record.value.unwrap().as_ptr(), input[22..].as_ptr());
+    }
+
+    #[test]
+    fn decode_ref_tells_a_tombstone_from_an_empty_value() {
+        let tombstone = encode(&ikey(b"apple", 2), &Entry::Tombstone).unwrap();
+        let empty = encode(&ikey(b"apple", 2), &val(b"")).unwrap();
+
+        let (tombstone, _) = decode_ref(&tombstone).unwrap().unwrap();
+        let (empty, _) = decode_ref(&empty).unwrap().unwrap();
+        assert_eq!(tombstone.value, None);
+        assert_eq!(empty.value, Some(b"".as_slice()));
+        assert_eq!(tombstone.to_record().entry, Entry::Tombstone);
+        assert_eq!(empty.to_record().entry, val(b""));
+    }
+
+    #[test]
+    fn decode_ref_only_reads_the_first_record() {
+        let mut input = encode(&ikey(b"apple", 1), &val(b"red")).unwrap();
+        input.extend(encode(&ikey(b"banana", 1), &val(b"yellow")).unwrap());
+        let (record, consumed) = decode_ref(&input).unwrap().unwrap();
+        assert_eq!(record.to_record(), rec(b"apple", 1, val(b"red")));
+        assert_eq!(consumed, 25);
+    }
+
+    #[test]
+    fn decode_ref_rejects_bad_records() {
+        let good = encode(&ikey(b"apple", 1), &val(b"red")).unwrap();
+        assert_eq!(decode_ref(b""), Ok(None));
+        for len in 1..good.len() {
+            let want = if len < HEADER_SIZE {
+                DecodeError::TruncatedHeader
+            } else {
+                DecodeError::TruncatedPayload
+            };
+            assert_eq!(decode_ref(&good[..len]), Err(want), "{len} bytes");
+        }
+
+        let mut bad_kind = good.clone();
+        bad_kind[0] = 0x02;
+        assert_eq!(decode_ref(&bad_kind), Err(DecodeError::UnknownKind(2)));
+
+        // a tombstone can't have a value
+        let mut bad_tombstone = good;
+        bad_tombstone[0] = KIND_TOMBSTONE;
+        assert_eq!(
+            decode_ref(&bad_tombstone),
+            Err(DecodeError::InvalidTombstone)
+        );
     }
 }
