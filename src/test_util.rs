@@ -1,5 +1,7 @@
 //! Small helpers shared by the unit tests
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -54,4 +56,37 @@ pub(crate) fn open_reader(path: &Path) -> Result<SsTableReader, SsTableReaderErr
 /// A payload whose bytes aren't all the same, so swapped or repeated fragments show up
 pub(crate) fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// The normal allocator, plus a count of how often each thread allocates
+struct CountingAllocator;
+
+thread_local! {
+    /// Allocations made by this thread. Tests run on their own threads, so they don't add to
+    /// each other's count
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: every call goes straight to `System`, and counting doesn't allocate
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        // SAFETY: the caller follows the rules of `alloc`, which are the same for `System`
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `System` in `alloc`
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// Runs `f` and returns its result, plus how many times it allocated
+pub(crate) fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = ALLOCATIONS.get();
+    let result = f();
+    (result, ALLOCATIONS.get() - before)
 }

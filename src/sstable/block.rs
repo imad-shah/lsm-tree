@@ -23,7 +23,7 @@
 use crate::checksum;
 use crate::entry::Entry;
 use crate::keys::InternalKey;
-use crate::record::{self, Record};
+use crate::record::{self, Record, RecordRef};
 use std::num::TryFromIntError;
 
 /// Size of one offset, of `n`, and of the checksum
@@ -215,8 +215,10 @@ impl Block {
     /// Decodes the i-th record, which sits between offset i and the next offset (or
     /// `offsets_start` for the last record)
     ///
+    /// The record borrows its key and value from the block, so nothing is copied
+    ///
     /// Returns [`BlockError::BadOffsets`] if the record doesn't fill that space exactly
-    pub(crate) fn record_at(&self, i: usize) -> Result<Record, BlockError> {
+    pub(crate) fn record_ref_at(&self, i: usize) -> Result<RecordRef<'_>, BlockError> {
         debug_assert!(
             i < self.n,
             "record index {i} out of range for {} records",
@@ -228,10 +230,15 @@ impl Block {
         } else {
             self.offsets_start
         };
-        match record::decode(&self.data[start..end])? {
+        match record::decode_ref(&self.data[start..end])? {
             Some((record, consumed)) if consumed == end - start => Ok(record),
             _ => Err(BlockError::BadOffsets),
         }
+    }
+
+    /// Same as [`Block::record_ref_at`], but the record gets its own copy of the key and value
+    pub(crate) fn record_at(&self, i: usize) -> Result<Record, BlockError> {
+        Ok(self.record_ref_at(i)?.to_record())
     }
 
     /// Reads offset i from the offsets array
@@ -247,7 +254,7 @@ impl Block {
     /// `seq <= read_seq`, or on the next user key if there isn't one. Callers need to
     /// check that the user key matches
     ///
-    /// Same search as [`Block::seek_pos`], then decodes the record it lands on
+    /// Same search as [`Block::seek_pos`], then copies out the record it lands on
     ///
     /// # Errors
     ///
@@ -267,7 +274,7 @@ impl Block {
     /// Useful when the caller wants to keep walking from that record. [`Block::seek`]
     /// hands back the record itself
     ///
-    /// This is a binary search, so it only decodes about log2(n) records
+    /// This is a binary search, so it decodes about log2(n) records
     ///
     /// # Errors
     ///
@@ -275,10 +282,11 @@ impl Block {
     /// touches is bad
     pub(crate) fn seek_pos(&self, target: &InternalKey) -> Result<usize, BlockError> {
         let (mut lo, mut hi) = (0, self.len());
+        let target = target.as_key_ref();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let record = self.record_at(mid)?;
-            if &record.key >= target {
+            let record = self.record_ref_at(mid)?;
+            if record.key >= target {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -303,7 +311,7 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{ikey, rec, val};
+    use crate::test_util::{allocations, ikey, rec, val};
 
     #[test]
     fn seek_finds_correct_record() {
@@ -471,13 +479,12 @@ mod tests {
         for k in [b"a".as_slice(), b"b", b"c", b"d", b"dd", b"e", b"f", b"g"] {
             for seq in 0..=10 {
                 let target = ikey(k, seq);
-                // Entry isn't Clone, so rebuild the value from seq
                 let want = entries
                     .iter()
                     .find(|(key, _)| key >= &target)
-                    .map(|(key, _)| Record {
+                    .map(|(key, entry)| Record {
                         key: key.clone(),
-                        entry: val(&[key.seq as u8]),
+                        entry: entry.clone(),
                     });
                 assert_eq!(block.seek(&target).unwrap(), want, "target {target:?}");
             }
@@ -575,5 +582,76 @@ mod tests {
         bytes[74..78].copy_from_slice(&500u32.to_le_bytes());
         fix_crc(&mut bytes);
         assert!(matches!(Block::decode(bytes), Err(BlockError::BadOffsets)));
+    }
+
+    #[test]
+    fn record_ref_at_matches_record_at() {
+        let block = Block::decode(three_record_block()).unwrap();
+        for i in 0..block.len() {
+            let borrowed = block.record_ref_at(i).unwrap();
+            assert!(
+                block
+                    .data
+                    .as_ptr_range()
+                    .contains(&borrowed.key.user_key.as_ptr())
+            );
+            assert_eq!(borrowed.to_record(), block.record_at(i).unwrap());
+        }
+    }
+
+    #[test]
+    fn record_ref_at_rejects_a_record_that_doesnt_fill_its_space() {
+        let mut bytes = three_record_block();
+        bytes[74..78].copy_from_slice(&30u32.to_le_bytes());
+        fix_crc(&mut bytes);
+        let block = Block::decode(bytes).unwrap();
+        assert!(matches!(
+            block.record_ref_at(0),
+            Err(BlockError::BadOffsets)
+        ));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "out of range")]
+    fn record_ref_at_out_of_range_panics() {
+        let block = Block::decode(three_record_block()).unwrap();
+        let _ = block.record_ref_at(3);
+    }
+
+    // the search only needs the key, but a bad value length still has to be an error
+    #[test]
+    fn searching_past_a_corrupt_value_is_an_error() {
+        let mut bytes = three_record_block();
+        // the middle record's value_len is at 38..42
+        bytes[38..42].copy_from_slice(&100u32.to_le_bytes());
+        fix_crc(&mut bytes);
+        let block = Block::decode(bytes).unwrap();
+        let target = ikey(b"fig", 7);
+        assert!(matches!(
+            block.seek_pos(&target),
+            Err(BlockError::Decode(_))
+        ));
+        assert!(matches!(block.seek(&target), Err(BlockError::Decode(_))));
+    }
+
+    #[test]
+    fn seek_pos_never_allocates() {
+        let block = Block::decode(three_record_block()).unwrap();
+        for target in [ikey(b"apple", 1), ikey(b"fig", 5), ikey(b"watermelon", 1)] {
+            let (pos, count) = allocations(|| block.seek_pos(&target));
+            pos.unwrap();
+            assert_eq!(count, 0, "{target:?}");
+        }
+    }
+
+    // one for the key and one for the value
+    #[test]
+    fn seek_only_allocates_for_the_record_it_returns() {
+        let block = Block::decode(three_record_block()).unwrap();
+        let target = ikey(b"fig", 5);
+        let (found, count) = allocations(|| block.seek(&target));
+        assert_eq!(found.unwrap(), Some(rec(b"fig", 3, val(b"sour"))));
+        assert_eq!(count, 2);
     }
 }
