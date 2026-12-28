@@ -24,8 +24,8 @@
 //!
 //! Anything that fails before the commit point leaves the tables and the memtable as they
 //! were. The table it was writing to becomes a leftover, which the next open deletes. A retry
-//! takes a fresh file number, so it never runs into that file. If the WAL was already switched, `log_number` would still
-//! point at the old one, so recovery replays both.
+//! takes a fresh file number, so it never runs into that file. If the WAL was already switched,
+//! `log_number` would still point at the old one, so recovery replays both.
 //!
 //! [`Engine::open`] works the same whether the folder is new, or left over from a clean exit
 //! or a crash. It opens every table the manifest lists, picks the seq counter up where the
