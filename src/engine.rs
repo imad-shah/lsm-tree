@@ -125,6 +125,8 @@ use std::sync::Arc;
 use version_edit::{DeletedFile, FileMeta, VersionEdit};
 use wal::{Wal, WalError};
 
+#[cfg(test)]
+mod crash_tests;
 mod filenames;
 mod manifest;
 mod version_edit;
