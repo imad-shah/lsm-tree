@@ -24,6 +24,7 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     │
     ├── engine.rs
     ├── engine/
+    │   ├── crash_tests.rs
     │   ├── filenames.rs
     │   ├── manifest.rs
     │   ├── version_edit.rs
