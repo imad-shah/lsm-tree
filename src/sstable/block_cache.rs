@@ -257,13 +257,13 @@ impl Shard {
     /// Panics if the shard is empty or the tail slot has no block.
     /// Either case indicates an internal invariant violation.
     fn evict_tail(&mut self) {
-        let slot = self.tail.expect("None means `used` is wrong");
+        let slot = self.tail.expect("nothing to evict, so `used` is wrong");
         self.unlink(slot);
         self.map.remove(&self.nodes[slot].key);
         let block = self.nodes[slot]
             .block
             .take()
-            .expect("nothing to evict, so used is wrong");
+            .expect("tail slot has no block, so the links are wrong");
         self.used -= block.size();
         self.free.push(slot);
     }
@@ -707,5 +707,51 @@ mod tests {
         });
         // also checks the links, `map`, `free` and `used` of every shard
         assert!(blocks_per_shard(&cache).iter().sum::<usize>() > 0);
+    }
+
+    #[test]
+    fn a_shard_follows_the_module_doc_example() {
+        let mut shard = Shard::new(300);
+        for key in [key(3, 0), key(5, 4100), key(5, 0)] {
+            shard.insert(key, block(100));
+        }
+        shard.get(&key(3, 0)).unwrap();
+        shard.get(&key(5, 4100)).unwrap();
+        assert_eq!(order(&shard), [key(5, 4100), key(3, 0), key(5, 0)]);
+
+        shard.get(&key(5, 0)).unwrap();
+        assert_eq!(order(&shard), [key(5, 0), key(5, 4100), key(3, 0)]);
+        let slots = order(&shard)
+            .iter()
+            .map(|k| shard.map[k])
+            .collect::<Vec<_>>();
+        assert_eq!(slots, [2, 1, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "is wrong")]
+    fn evicting_from_an_empty_shard_panics() {
+        Shard::new(300).evict_tail();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "assertion")]
+    fn pushing_a_slot_that_is_already_linked_panics() {
+        full_shard().push_front(1);
+    }
+
+    #[test]
+    fn a_shard_whose_lock_holder_panicked_is_not_used_again() {
+        let cache = BlockCache::new(1600, 1);
+        cache.insert(key(1, 0), block(100));
+        thread::scope(|s| {
+            let holder = s.spawn(|| {
+                let _guard = cache.lock_shard(&key(1, 0));
+                panic!("the holder panics on purpose");
+            });
+            assert!(holder.join().is_err());
+            assert!(s.spawn(|| cache.get(&key(1, 0))).join().is_err());
+        });
     }
 }
