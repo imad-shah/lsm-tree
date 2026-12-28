@@ -3,20 +3,22 @@
 //! [`SsTableReader::open`] reads the footer, then uses its handles to load the bloom filter
 //! and the index block into memory. That happens once per table
 //!
-//! After that, each data block costs one disk read. [`SsTableReader::get`] asks the filter
-//! first, and stops there if the key isn't in the table. Otherwise it seeks the in-memory
-//! index for the one data block that could hold the key, reads it, and seeks inside it
+//! [`SsTableReader::get`] asks the filter first, and stops there if the key isn't in the
+//! table. Otherwise it seeks the in-memory index for the one data block that could hold the
+//! key, loads it, and seeks inside it
 //!
-//! [`SsTableIter`] walks the index in order and reads each data block when it gets to it. It
+//! [`SsTableIter`] walks the index in order and loads each data block when it gets to it. It
 //! wants every record, so it doesn't use the filter
 //!
-//! Both go through [`SsTableReader::data_block`], which turns an index position into a
-//! data block read from disk
+//! Both load blocks with [`SsTableReader::data_block`], which looks in the [`BlockCache`]
+//! first and only reads from disk on a miss. A hit skips the read, the checksum and the
+//! offset checks, since a cached block already passed them.
 
 use crate::entry::Entry;
 use crate::keys::InternalKey;
 use crate::record::Record;
 use crate::sstable::block::{Block, BlockError};
+use crate::sstable::block_cache::{BlockCache, BlockKey};
 use crate::sstable::bloom_filter::{Filter, FilterError};
 use crate::sstable::format::{BlockHandle, Footer, FormatError, bloom_filter_key};
 use std::fs::File;
@@ -24,6 +26,17 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Whether a block read from disk gets added to the [`BlockCache`]
+///
+/// The cache is searched first either way
+pub(crate) enum CacheFill {
+    /// For point lookups, which often want the same blocks again
+    Yes,
+    /// For iterators. A scan or compaction reads every block once, which would push out the
+    /// blocks that lookups keep using.
+    No,
+}
 
 /// Errors from opening or reading an SSTable
 #[derive(Debug)]
@@ -77,8 +90,8 @@ impl From<BlockError> for SsTableReaderError {
 
 /// An open SSTable, with its index block and bloom filter in memory
 ///
-/// The data blocks stay on disk. Each `get` reads at most one of them, and [`SsTableIter`]
-/// reads them one at a time
+/// The data blocks stay on disk, and the recently used ones are in the cache too. Each `get`
+/// needs at most one of them, and [`SsTableIter`] goes through them one at a time
 pub(crate) struct SsTableReader {
     /// Opened read only in `open` and kept open, so every block read goes through it
     file: File,
@@ -90,6 +103,10 @@ pub(crate) struct SsTableReader {
     index: Block,
     /// Says which user keys can't be in the table. `None` if the table was written without one
     filter: Option<Filter>,
+    /// The table's file number, which tells its blocks apart from other tables' in the cache
+    file_number: u64,
+    /// Recently used data blocks, shared with every other table
+    cache: Arc<BlockCache>,
 }
 
 impl SsTableReader {
@@ -101,6 +118,9 @@ impl SsTableReader {
     ///
     /// The metaindex says where the filter is, and it's dropped once the filter is loaded. A
     /// table without a filter still opens, and every `get` on it goes to the index
+    ///
+    /// `file_number` has to be different for every table that shares `cache`, or they would
+    /// get each other's blocks.
     ///
     /// Data blocks aren't read here. A corrupt data block only shows up when `get` or
     /// the iterator reaches it
@@ -115,7 +135,11 @@ impl SsTableReader {
     /// - [`SsTableReaderError::Block`] if the metaindex or index block is corrupt
     /// - [`SsTableReaderError::Filter`] if the filter is corrupt
     /// - anything [`SsTableReader::filter_handle`] returns
-    pub(crate) fn open(path: &Path) -> Result<Self, SsTableReaderError> {
+    pub(crate) fn open(
+        path: &Path,
+        file_number: u64,
+        cache: Arc<BlockCache>,
+    ) -> Result<Self, SsTableReaderError> {
         let f = File::open(path)?;
         // the footer is always the last 40 bytes, so the file size says where it starts
         let file_size = f.metadata()?.len();
@@ -156,6 +180,8 @@ impl SsTableReader {
             data_end,
             index,
             filter,
+            file_number,
+            cache,
         })
     }
 
@@ -165,7 +191,9 @@ impl SsTableReader {
     /// If the filter says the user key isn't here, nothing is read from disk
     ///
     /// Otherwise, the first index key `>= target` is the last key of the only data block that
-    /// can hold it. That block is read from disk and searched the same way
+    /// can hold it. That block is loaded and searched the same way
+    ///
+    /// The block is cached even if the key turns out not to be in it
     ///
     /// - `Some(Entry::Value(_))`: the key is live in this table at `target.seq`
     /// - `Some(Entry::Tombstone)`: the key was deleted, so callers must stop searching
@@ -192,8 +220,8 @@ impl SsTableReader {
             return Ok(None);
         }
 
-        // read that block from disk and search it the same way
-        let block = self.data_block(i)?;
+        // load that block and search it the same way
+        let block = self.data_block(i, CacheFill::Yes)?;
         match block.seek(target)? {
             Some(r) if r.key.user_key == target.user_key => Ok(Some(r.entry)),
             // landed on the next user key, so this table has no visible version
@@ -204,7 +232,13 @@ impl SsTableReader {
         }
     }
 
-    /// Reads data block `i` from disk, using index record `i` to find it
+    /// Returns data block `i`, from the cache if it's there and from disk if not
+    ///
+    /// On a miss the block is read and checked by [`SsTableReader::read_block`], and `fill`
+    /// says whether it's added to the cache. A block that fails the checks is never cached.
+    ///
+    /// The block comes in an [`Arc`], so the cache and the caller can share it without copying
+    /// its bytes. The caller can keep using it even if the cache evicts it.
     ///
     /// Index record `i` is block `i`'s last key mapped to block `i`'s handle. The
     /// builder stores the handle as the record's value, encoded as 16 bytes. A
@@ -217,15 +251,29 @@ impl SsTableReader {
     /// - [`SsTableReaderError::BadIndexEntry`] if the index record is a tombstone
     /// - [`SsTableReaderError::Format`] if its value isn't a 16 byte handle
     /// - anything [`SsTableReader::read_block`] returns
-    fn data_block(&self, i: usize) -> Result<Block, SsTableReaderError> {
+    fn data_block(&self, i: usize, fill: CacheFill) -> Result<Arc<Block>, SsTableReaderError> {
         let index_record = self.index.record_at(i)?;
 
         // turn the index record's value back into the handle the builder stored
         let handle = Self::decode_handle(&index_record.entry, SsTableReaderError::BadIndexEntry)?;
+        let key = BlockKey {
+            file_number: self.file_number,
+            offset: handle.offset,
+        };
 
-        // read and check the block that handle points at. it can't reach past `data_end`,
-        // where the data blocks stop
-        Self::read_block(&self.file, handle, self.data_end)
+        // check block cache first
+        if let Some(value) = self.cache.get(&key) {
+            return Ok(value);
+        }
+
+        // otherwise read from disk
+        let block = Arc::new(Self::read_block(&self.file, handle, self.data_end)?);
+
+        // if cachefill::yes, then add it to the cache for future lookups
+        if let CacheFill::Yes = fill {
+            self.cache.insert(key, Arc::clone(&block));
+        }
+        Ok(block)
     }
 
     /// Finds the bloom filter's handle in the metaindex
@@ -319,8 +367,8 @@ impl SsTableReader {
 
 /// Walks every record in a table in order, one data block at a time
 ///
-/// Only the current data block is in memory. When it runs out, the next index record
-/// says which block to read next
+/// It only holds the current data block. When that runs out, the next index record says which
+/// block to load next. Blocks that are already cached get used, but new ones aren't added.
 ///
 /// It holds the reader in an [`Arc`], a pointer that shares ownership. Every clone of
 /// the `Arc` keeps the same reader alive, and the reader (and its open file) is only
@@ -338,7 +386,7 @@ pub(crate) struct SsTableIter {
     index_pos: usize,
     /// The data block being walked. `None` before the first block is read and after the
     /// last one is done
-    block: Option<Block>,
+    block: Option<Arc<Block>>,
     /// Which record in `block` to hand out next
     block_pos: usize,
     /// Set at the end or after an error, so `next` keeps returning `None` instead of
@@ -363,7 +411,7 @@ impl SsTableIter {
 impl Iterator for SsTableIter {
     type Item = Result<Record, SsTableReaderError>;
 
-    /// Hands out the next record, reading the next data block first if the current one
+    /// Hands out the next record, loading the next data block first if the current one
     /// is used up
     ///
     /// After the first error it returns that error once, then `None` from then on
@@ -373,7 +421,7 @@ impl Iterator for SsTableIter {
         }
 
         loop {
-            // 1. does the current block still have a record? hand it out and stop
+            // if the current block has a record, hand it out and return
             if let Some(block) = &self.block
                 && self.block_pos < block.len()
             {
@@ -385,7 +433,7 @@ impl Iterator for SsTableIter {
                 return Some(res);
             }
 
-            // 2. no, are there any blocks left? if not, the whole table is done
+            // otherwise, check if there are still more blocks to process
             if self.index_pos == self.reader.index.len() {
                 self.done = true;
                 // free the last block now instead of when the iterator is dropped
@@ -393,8 +441,8 @@ impl Iterator for SsTableIter {
                 return None;
             }
 
-            // 3. there are, so read the next one and go back to 1
-            match self.reader.data_block(self.index_pos) {
+            // else continue processing and loop again
+            match self.reader.data_block(self.index_pos, CacheFill::No) {
                 Ok(block) => {
                     self.block = Some(block);
                     self.block_pos = 0;
@@ -415,7 +463,7 @@ mod tests {
     use crate::sstable::block::BlockBuilder;
     use crate::sstable::builder::SsTableBuilder;
     use crate::sstable::format::BLOOM_FILTER_KEY;
-    use crate::test_util::{ikey, val};
+    use crate::test_util::{ikey, open_reader, val};
     use std::path::PathBuf;
     use tempfile::tempdir;
 
@@ -431,7 +479,7 @@ mod tests {
     }
 
     fn open_table(dir: &Path, target: usize, records: &[(InternalKey, Entry)]) -> SsTableReader {
-        SsTableReader::open(&build_table(dir, target, records)).unwrap()
+        open_reader(&build_table(dir, target, records)).unwrap()
     }
 
     /// The builder's round trip table. Block 0 is `[apple@3, banana@1]` and block 1 is
@@ -553,7 +601,7 @@ mod tests {
     #[test]
     fn open_then_get() {
         let dir = tempdir().unwrap();
-        let reader = SsTableReader::open(&write_table(dir.path())).unwrap();
+        let reader = open_reader(&write_table(dir.path())).unwrap();
         assert_eq!(reader.index.len(), 2);
         assert_eq!(
             reader.get(&ikey(b"banana", 5)).unwrap(),
@@ -568,8 +616,8 @@ mod tests {
     #[test]
     fn data_block_follows_its_index_record() {
         let dir = tempdir().unwrap();
-        let reader = SsTableReader::open(&write_table(dir.path())).unwrap();
-        let block = reader.data_block(0).unwrap();
+        let reader = open_reader(&write_table(dir.path())).unwrap();
+        let block = reader.data_block(0, CacheFill::No).unwrap();
         let keys: Vec<_> = block.iter().map(|r| r.unwrap().key).collect();
         assert_eq!(keys, vec![ikey(b"apple", 3), ikey(b"banana", 1)]);
     }
@@ -582,7 +630,7 @@ mod tests {
         // last byte of the file is the last byte of the magic
         flip_byte(&fp, len - 1);
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::Format(FormatError::BadMagic))
         ));
     }
@@ -594,7 +642,7 @@ mod tests {
             let fp = dir.path().join(format!("short{size}.sst"));
             std::fs::write(&fp, vec![0u8; size]).unwrap();
             assert!(
-                matches!(SsTableReader::open(&fp), Err(SsTableReaderError::TooShort)),
+                matches!(open_reader(&fp), Err(SsTableReaderError::TooShort)),
                 "size {size}"
             );
         }
@@ -607,7 +655,7 @@ mod tests {
         // still in bounds, just one byte short of the footer
         rewrite_footer(&fp, |f| f.index.size -= 1);
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::BadLayout)
         ));
     }
@@ -618,7 +666,7 @@ mod tests {
         let fp = write_table(dir.path());
         rewrite_footer(&fp, |f| f.metaindex.offset = 0);
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::BadLayout)
         ));
     }
@@ -630,7 +678,7 @@ mod tests {
         // offset + size overflows u64
         rewrite_footer(&fp, |f| f.index.offset = u64::MAX);
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::BadLayout)
         ));
     }
@@ -653,7 +701,7 @@ mod tests {
         std::fs::write(&fp, bytes).unwrap();
 
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::BadLayout)
         ));
     }
@@ -665,7 +713,7 @@ mod tests {
         let index = footer_of(&std::fs::read(&fp).unwrap()).index;
         flip_byte(&fp, index.offset as usize);
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::Block(BlockError::ChecksumMismatch))
         ));
     }
@@ -677,7 +725,7 @@ mod tests {
         let meta = footer_of(&std::fs::read(&fp).unwrap()).metaindex;
         flip_byte(&fp, meta.offset as usize);
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::Block(BlockError::ChecksumMismatch))
         ));
     }
@@ -690,7 +738,7 @@ mod tests {
         // the filter ends where the metaindex starts
         flip_byte(&fp, meta.offset as usize - 1);
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::Filter(FilterError::BadChecksum))
         ));
     }
@@ -705,7 +753,7 @@ mod tests {
                 Entry::Value(BlockHandle { offset, size }.encode().to_vec())
             });
             assert!(
-                matches!(SsTableReader::open(&fp), Err(SsTableReaderError::BadLayout)),
+                matches!(open_reader(&fp), Err(SsTableReaderError::BadLayout)),
                 "({offset}, {size})"
             );
             std::fs::remove_file(&fp).unwrap();
@@ -718,7 +766,7 @@ mod tests {
         let fp = write_table(dir.path());
         rewrite_metaindex(&fp, BLOOM_FILTER_KEY, |handle| val(&handle.encode()[..15]));
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::Format(FormatError::BadHandle(15)))
         ));
     }
@@ -729,7 +777,7 @@ mod tests {
         let fp = write_table(dir.path());
         rewrite_metaindex(&fp, BLOOM_FILTER_KEY, |_| Entry::Tombstone);
         assert!(matches!(
-            SsTableReader::open(&fp),
+            open_reader(&fp),
             Err(SsTableReaderError::BadMetaindexEntry)
         ));
     }
@@ -742,7 +790,7 @@ mod tests {
         rewrite_metaindex(&fp, b"other", |handle| {
             Entry::Value(handle.encode().to_vec())
         });
-        let reader = SsTableReader::open(&fp).unwrap();
+        let reader = open_reader(&fp).unwrap();
         assert!(reader.filter.is_none());
         assert_eq!(reader.get(&ikey(b"apple", 9)).unwrap(), Some(val(b"red")));
     }
@@ -750,7 +798,7 @@ mod tests {
     #[test]
     fn data_blocks_end_where_the_filter_starts() {
         let dir = tempdir().unwrap();
-        let reader = SsTableReader::open(&write_table(dir.path())).unwrap();
+        let reader = open_reader(&write_table(dir.path())).unwrap();
         let last = data_handle(&reader, 1);
         assert_eq!(reader.data_end, last.offset + last.size);
     }
@@ -760,7 +808,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let fp = write_table(dir.path());
         flip_byte(&fp, 0);
-        let reader = SsTableReader::open(&fp).unwrap();
+        let reader = open_reader(&fp).unwrap();
         // apple and avocado both belong in block 0, which is corrupt
         assert_eq!(reader.get(&ikey(b"avocado", 9)).unwrap(), None);
         assert!(reader.get(&ikey(b"apple", 9)).is_err());
@@ -773,7 +821,7 @@ mod tests {
         write_raw_table(&fp, &[(ikey(b"banana", 3), val(b"yellow"))], |handle| {
             (ikey(b"banana", 3), Entry::Value(handle.encode().to_vec()))
         });
-        let reader = SsTableReader::open(&fp).unwrap();
+        let reader = open_reader(&fp).unwrap();
         assert_eq!(
             reader.get(&ikey(b"banana", 5)).unwrap(),
             Some(val(b"yellow"))
@@ -786,9 +834,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let fp = write_table(dir.path());
         flip_byte(&fp, 0);
-        let reader = SsTableReader::open(&fp).unwrap();
+        let reader = open_reader(&fp).unwrap();
         assert!(matches!(
-            reader.data_block(0),
+            reader.data_block(0, CacheFill::No),
             Err(SsTableReaderError::Block(BlockError::ChecksumMismatch))
         ));
     }
@@ -797,7 +845,7 @@ mod tests {
     fn open_missing_file_is_not_found() {
         let dir = tempdir().unwrap();
         assert!(matches!(
-            SsTableReader::open(&dir.path().join("missing.sst")),
+            open_reader(&dir.path().join("missing.sst")),
             Err(SsTableReaderError::Io(ref e)) if e.kind() == io::ErrorKind::NotFound
         ));
     }
@@ -898,7 +946,7 @@ mod tests {
     #[test]
     fn get_before_the_first_key_is_none() {
         let dir = tempdir().unwrap();
-        let reader = SsTableReader::open(&write_table(dir.path())).unwrap();
+        let reader = open_reader(&write_table(dir.path())).unwrap();
         // lands on apple@3 in block 0, a different user key
         assert_eq!(reader.get(&ikey(b"aaa", 9)).unwrap(), None);
         assert_eq!(reader.get(&ikey(b"", 9)).unwrap(), None);
@@ -947,7 +995,7 @@ mod tests {
         write_raw_table(&fp, &[(ikey(b"apple", 3), val(b"red"))], |_| {
             (ikey(b"apple", 3), Entry::Tombstone)
         });
-        let reader = SsTableReader::open(&fp).unwrap();
+        let reader = open_reader(&fp).unwrap();
         assert!(matches!(
             reader.get(&ikey(b"apple", 5)),
             Err(SsTableReaderError::BadIndexEntry)
@@ -962,7 +1010,7 @@ mod tests {
             // one byte short of a handle
             (ikey(b"apple", 3), val(&handle.encode()[..15]))
         });
-        let reader = SsTableReader::open(&fp).unwrap();
+        let reader = open_reader(&fp).unwrap();
         assert!(matches!(
             reader.get(&ikey(b"apple", 5)),
             Err(SsTableReaderError::Format(FormatError::BadHandle(15)))
@@ -981,7 +1029,7 @@ mod tests {
             };
             (ikey(b"apple", 3), Entry::Value(too_big.encode().to_vec()))
         });
-        let reader = SsTableReader::open(&fp).unwrap();
+        let reader = open_reader(&fp).unwrap();
         assert!(matches!(
             reader.get(&ikey(b"apple", 5)),
             Err(SsTableReaderError::HandleOutOfBounds(_))
@@ -999,7 +1047,7 @@ mod tests {
                 Entry::Value(handle.encode().to_vec()),
             )
         });
-        let reader = SsTableReader::open(&fp).unwrap();
+        let reader = open_reader(&fp).unwrap();
         // the index sends mango to this block, which has nothing >= mango. returning
         // None would send the engine on to older tables
         assert!(matches!(
@@ -1013,7 +1061,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let fp = write_table(dir.path());
         flip_byte(&fp, 0);
-        let reader = SsTableReader::open(&fp).unwrap();
+        let reader = open_reader(&fp).unwrap();
         assert!(matches!(
             reader.get(&ikey(b"apple", 5)),
             Err(SsTableReaderError::Block(BlockError::ChecksumMismatch))
@@ -1047,7 +1095,7 @@ mod tests {
     #[test]
     fn iter_keeps_returning_none_after_the_end() {
         let dir = tempdir().unwrap();
-        let reader = Arc::new(SsTableReader::open(&write_table(dir.path())).unwrap());
+        let reader = Arc::new(open_reader(&write_table(dir.path())).unwrap());
         let mut iter = SsTableIter::new(reader);
         assert_eq!(iter.by_ref().count(), 3);
         assert!(iter.next().is_none());
@@ -1058,10 +1106,10 @@ mod tests {
     fn iter_stops_after_a_corrupt_block() {
         let dir = tempdir().unwrap();
         let fp = write_table(dir.path());
-        let block_1 = data_handle(&SsTableReader::open(&fp).unwrap(), 1);
+        let block_1 = data_handle(&open_reader(&fp).unwrap(), 1);
         flip_byte(&fp, block_1.offset as usize);
 
-        let mut iter = SsTableIter::new(Arc::new(SsTableReader::open(&fp).unwrap()));
+        let mut iter = SsTableIter::new(Arc::new(open_reader(&fp).unwrap()));
         assert_eq!(iter.next().unwrap().unwrap().key, ikey(b"apple", 3));
         assert_eq!(iter.next().unwrap().unwrap().key, ikey(b"banana", 1));
         assert!(matches!(
@@ -1075,7 +1123,7 @@ mod tests {
     #[test]
     fn iter_outlives_the_openers_handle() {
         let dir = tempdir().unwrap();
-        let reader = Arc::new(SsTableReader::open(&write_table(dir.path())).unwrap());
+        let reader = Arc::new(open_reader(&write_table(dir.path())).unwrap());
         let iter = SsTableIter::new(Arc::clone(&reader));
         // the iterator's clone keeps the reader and its file open
         drop(reader);
@@ -1085,12 +1133,163 @@ mod tests {
     #[test]
     fn iters_on_one_reader_are_independent() {
         let dir = tempdir().unwrap();
-        let reader = Arc::new(SsTableReader::open(&write_table(dir.path())).unwrap());
+        let reader = Arc::new(open_reader(&write_table(dir.path())).unwrap());
         let mut a = SsTableIter::new(Arc::clone(&reader));
         let mut b = SsTableIter::new(reader);
         assert_eq!(a.next().unwrap().unwrap().key, ikey(b"apple", 3));
         assert_eq!(a.next().unwrap().unwrap().key, ikey(b"banana", 1));
         assert_eq!(b.next().unwrap().unwrap().key, ikey(b"apple", 3));
         assert_eq!(a.next().unwrap().unwrap().key, ikey(b"grape", 2));
+    }
+
+    /// A cache with room for every block these tests read
+    fn big_cache() -> Arc<BlockCache> {
+        Arc::new(BlockCache::new(1 << 20, 1))
+    }
+
+    /// Whether `cache` holds data block `i` of the table `reader` has open
+    fn is_cached(cache: &BlockCache, reader: &SsTableReader, file_number: u64, i: usize) -> bool {
+        let offset = data_handle(reader, i).offset;
+        cache
+            .get(&BlockKey {
+                file_number,
+                offset,
+            })
+            .is_some()
+    }
+
+    #[test]
+    fn get_caches_only_the_block_it_read() {
+        let dir = tempdir().unwrap();
+        let cache = big_cache();
+        let reader = SsTableReader::open(&write_table(dir.path()), 7, Arc::clone(&cache)).unwrap();
+        assert!(!is_cached(&cache, &reader, 7, 0));
+        assert!(!is_cached(&cache, &reader, 7, 1));
+
+        reader.get(&ikey(b"grape", 9)).unwrap();
+        assert!(!is_cached(&cache, &reader, 7, 0));
+        assert!(is_cached(&cache, &reader, 7, 1));
+    }
+
+    #[test]
+    fn a_cached_block_is_not_read_from_disk_again() {
+        let dir = tempdir().unwrap();
+        let fp = write_table(dir.path());
+        let reader = SsTableReader::open(&fp, 7, big_cache()).unwrap();
+        let block_1 = data_handle(&reader, 1);
+        assert_eq!(reader.get(&ikey(b"apple", 9)).unwrap(), Some(val(b"red")));
+
+        // both blocks are bad on disk now, so only a cached one can still be read
+        flip_byte(&fp, 0);
+        flip_byte(&fp, block_1.offset as usize);
+        assert_eq!(reader.get(&ikey(b"apple", 9)).unwrap(), Some(val(b"red")));
+        // banana was never looked up, but it's in the same block as apple
+        assert_eq!(
+            reader.get(&ikey(b"banana", 9)).unwrap(),
+            Some(val(b"yellow"))
+        );
+        assert!(reader.get(&ikey(b"grape", 9)).is_err());
+    }
+
+    #[test]
+    fn a_block_is_cached_even_when_the_key_is_not_in_it() {
+        let dir = tempdir().unwrap();
+        let cache = big_cache();
+        let reader = SsTableReader::open(&write_table(dir.path()), 7, Arc::clone(&cache)).unwrap();
+        // the filter knows apple, but its only version is too new for seq 1
+        assert_eq!(reader.get(&ikey(b"apple", 1)).unwrap(), None);
+        assert!(is_cached(&cache, &reader, 7, 0));
+    }
+
+    #[test]
+    fn a_corrupt_block_is_not_cached() {
+        let dir = tempdir().unwrap();
+        let fp = write_table(dir.path());
+        let cache = big_cache();
+        let reader = SsTableReader::open(&fp, 7, Arc::clone(&cache)).unwrap();
+
+        flip_byte(&fp, 0);
+        for _ in 0..2 {
+            assert!(matches!(
+                reader.get(&ikey(b"apple", 9)),
+                Err(SsTableReaderError::Block(BlockError::ChecksumMismatch))
+            ));
+            assert!(!is_cached(&cache, &reader, 7, 0));
+        }
+        // flipping it back repairs the block
+        flip_byte(&fp, 0);
+        assert_eq!(reader.get(&ikey(b"apple", 9)).unwrap(), Some(val(b"red")));
+    }
+
+    #[test]
+    fn tables_sharing_a_cache_do_not_mix_up_their_blocks() {
+        // both tables have a block at offset 0, and only the file number tells them apart
+        let (dir_a, dir_b) = (tempdir().unwrap(), tempdir().unwrap());
+        let cache = big_cache();
+        let open = |dir: &Path, file_number, value| {
+            let path = build_table(dir, 40, &[(ikey(b"apple", 1), val(value))]);
+            SsTableReader::open(&path, file_number, Arc::clone(&cache)).unwrap()
+        };
+        let a = open(dir_a.path(), 7, b"red");
+        let b = open(dir_b.path(), 8, b"green");
+        for _ in 0..2 {
+            assert_eq!(a.get(&ikey(b"apple", 9)).unwrap(), Some(val(b"red")));
+            assert_eq!(b.get(&ikey(b"apple", 9)).unwrap(), Some(val(b"green")));
+        }
+    }
+
+    #[test]
+    fn iter_does_not_add_to_the_cache() {
+        let dir = tempdir().unwrap();
+        let cache = big_cache();
+        let reader =
+            Arc::new(SsTableReader::open(&write_table(dir.path()), 7, Arc::clone(&cache)).unwrap());
+        assert_eq!(SsTableIter::new(Arc::clone(&reader)).count(), 3);
+        assert!(!is_cached(&cache, &reader, 7, 0));
+        assert!(!is_cached(&cache, &reader, 7, 1));
+    }
+
+    #[test]
+    fn iter_uses_blocks_that_are_already_cached() {
+        let dir = tempdir().unwrap();
+        let fp = write_table(dir.path());
+        let reader = Arc::new(SsTableReader::open(&fp, 7, big_cache()).unwrap());
+        reader.get(&ikey(b"apple", 9)).unwrap();
+
+        // block 0 is bad on disk but cached, so the iterator still gets through it
+        flip_byte(&fp, 0);
+        let keys: Vec<_> = SsTableIter::new(reader).map(|r| r.unwrap().key).collect();
+        assert_eq!(
+            keys,
+            [ikey(b"apple", 3), ikey(b"banana", 1), ikey(b"grape", 2)]
+        );
+    }
+
+    #[test]
+    fn threads_get_the_right_values_when_the_cache_is_too_small() {
+        let dir = tempdir().unwrap();
+        let records: Vec<_> = (0..100)
+            .map(|i| {
+                let key = format!("k{i:03}");
+                (ikey(key.as_bytes(), 1), val(key.as_bytes()))
+            })
+            .collect();
+        // 3 records of 25 B plus 20 B of offsets, n and checksum is 95 B, so 5 blocks fit
+        let path = build_table(dir.path(), 64, &records);
+        let reader = SsTableReader::open(&path, 7, Arc::new(BlockCache::new(500, 1))).unwrap();
+        assert_eq!(reader.index.len(), 34);
+
+        std::thread::scope(|s| {
+            for thread in 0..4 {
+                let (reader, records) = (&reader, &records);
+                s.spawn(move || {
+                    for step in 0..1_000 {
+                        // each thread goes through the keys in its own order
+                        let (key, entry) = &records[(step * (2 * thread + 1) + thread) % 100];
+                        assert_eq!(reader.get(key).unwrap().as_ref(), Some(entry), "{key:?}");
+                    }
+                });
+            }
+        });
     }
 }

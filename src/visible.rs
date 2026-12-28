@@ -121,8 +121,8 @@ mod tests {
     use super::*;
     use crate::memtable::MemTable;
     use crate::merge::{MergeIterator, Source};
-    use crate::sstable::{SsTableBuilder, SsTableIter, SsTableReader};
-    use crate::test_util::{rec, val};
+    use crate::sstable::{SsTableBuilder, SsTableIter};
+    use crate::test_util::{open_reader, rec, val};
     use std::sync::Arc;
     use tempfile::tempdir;
 
@@ -303,7 +303,7 @@ mod tests {
             builder.add(&r.key, &r.entry).unwrap();
         }
         builder.finish().unwrap();
-        let reader = Arc::new(SsTableReader::open(&path).unwrap());
+        let reader = Arc::new(open_reader(&path).unwrap());
 
         let mut active = MemTable::new();
         active.put(b"apple".to_vec(), 4, b"red".to_vec());

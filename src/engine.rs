@@ -62,6 +62,10 @@
 //! - [`Engine::scan_at`] merges the memtable and every table with [`MergeIterator`],
 //!   then [`Visible`] filters that down to what a reader at `read_seq` sees
 //!
+//! Every table shares one [`BlockCache`], so a lookup only goes to disk for a data block that
+//! wasn't used recently. Scans and compactions use the blocks that are in it, but don't add
+//! any. Otherwise one big scan would push out the blocks that lookups keep using
+//!
 //! [`Engine::compact_all`] merges every table into one and drops the versions no reader
 //! can reach anymore. `oldest_live` is the oldest snapshot still in use, so every reader
 //! is at or above it (a watermark). For each user key, from newest to oldest:
@@ -104,7 +108,8 @@ use crate::memtable::MemTable;
 use crate::merge::{MergeIterator, Source};
 use crate::record::Record;
 use crate::sstable::{
-    SsTableBuilder, SsTableBuilderError, SsTableIter, SsTableReader, SsTableReaderError,
+    BlockCache, NUM_SHARDS, SsTableBuilder, SsTableBuilderError, SsTableIter, SsTableReader,
+    SsTableReaderError,
 };
 use crate::visible::Visible;
 use crate::write_batch::{WriteBatch, WriteBatchDecodeError};
@@ -128,6 +133,8 @@ mod wal;
 const BLOCK_SIZE_TARGET: usize = 4096;
 /// How big the memtable can get before the next write flushes it
 const MEMTABLE_SIZE_LIMIT: usize = 64 * 1024 * 1024;
+/// How many bytes of data blocks to keep in memory, shared by every table
+const BLOCK_CACHE_SIZE_LIMIT: usize = 32 * 1024 * 1024;
 
 /// The storage engine
 pub(crate) struct Engine {
@@ -148,6 +155,9 @@ pub(crate) struct Engine {
     stopped: Option<io::ErrorKind>,
     /// Size limit of [`MemTable`] before it gets flushed
     memtable_limit: usize,
+    /// Recently used data blocks from every table. Each open table holds a clone of this
+    /// [`Arc`], so they all use the same cache
+    block_cache: Arc<BlockCache>,
 }
 
 /// One table the engine reads from
@@ -343,8 +353,9 @@ impl Engine {
             manifest,
             torn_tail,
         } = Manifest::open(dir)?;
+        let block_cache = Arc::new(BlockCache::new(BLOCK_CACHE_SIZE_LIMIT, NUM_SHARDS));
         for meta in manifest.files() {
-            let handle = Engine::open_table(dir, meta.clone())?;
+            let handle = Engine::open_table(dir, meta.clone(), &block_cache)?;
             sstables.push(handle);
         }
         let path = dir.to_path_buf();
@@ -357,6 +368,7 @@ impl Engine {
             wal: None,
             stopped: None,
             memtable_limit: MEMTABLE_SIZE_LIMIT,
+            block_cache,
         };
         let mut torn_wals = Vec::new();
         let mut prev = None;
@@ -473,13 +485,19 @@ impl Engine {
 
     /// Opens the table `meta` describes, once its size on disk matches `meta`
     ///
+    /// The table keeps its data blocks in `block_cache`, under its file number
+    ///
     /// # Errors
     ///
     /// - [`EngineError::MissingTable`] if the file isn't there
     /// - [`EngineError::Io`] if its size can't be checked for another reason
     /// - [`EngineError::WrongTableSize`] if the file isn't `meta.file_size` bytes
     /// - [`EngineError::Read`] if the table can't be opened
-    fn open_table(dir: &Path, meta: FileMeta) -> Result<SsTableHandle, EngineError> {
+    fn open_table(
+        dir: &Path,
+        meta: FileMeta,
+        block_cache: &Arc<BlockCache>,
+    ) -> Result<SsTableHandle, EngineError> {
         let path = dir.join(table_name(meta.file_number));
         let path_len = match fs::metadata(&path) {
             Ok(m) => m.len(),
@@ -497,7 +515,11 @@ impl Engine {
                 got: path_len,
             });
         }
-        let reader = Arc::new(SsTableReader::open(&path)?);
+        let reader = Arc::new(SsTableReader::open(
+            &path,
+            meta.file_number,
+            Arc::clone(block_cache),
+        )?);
         Ok(SsTableHandle { meta, reader })
     }
 
@@ -895,7 +917,7 @@ impl Engine {
     ) -> Result<SsTableHandle, EngineError> {
         let meta = builder.finish()?;
         sync_dir(&self.dir)?;
-        Self::open_table(&self.dir, FileMeta::new(number, 0, meta))
+        Self::open_table(&self.dir, FileMeta::new(number, 0, meta), &self.block_cache)
     }
 
     /// Merges every sstable into one new sstable, saves the swap in the manifest, then
@@ -1113,7 +1135,7 @@ impl GarbageCollector {
 mod tests {
     use super::*;
     use crate::log::writer::LogWriter;
-    use crate::test_util::{rec, val};
+    use crate::test_util::{open_reader, rec, val};
     use std::io::ErrorKind;
     use tempfile::{TempDir, tempdir};
 
@@ -1222,7 +1244,7 @@ mod tests {
 
     /// Opens the table at `path` and reads back every record in it
     fn read_table(path: &Path) -> Vec<Record> {
-        let reader = SsTableReader::open(path).unwrap();
+        let reader = open_reader(path).unwrap();
         SsTableIter::new(Arc::new(reader))
             .collect::<Result<_, _>>()
             .unwrap()
@@ -1410,6 +1432,67 @@ mod tests {
         assert_eq!(eng.get(b"aa").unwrap(), None);
         // banana is found in the newer table, so the bad one is never read
         assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
+    }
+
+    #[test]
+    fn a_second_get_reads_the_block_from_memory() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.flush().unwrap();
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+
+        // the block on disk is bad now, so this can only come from the cache
+        corrupt_first_data_block(&table(&dir, 3));
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+
+        // a new engine starts with an empty cache, so it has to read the bad block
+        drop(eng);
+        let (eng, _) = reopen(&dir);
+        assert!(eng.get(b"apple").is_err());
+    }
+
+    #[test]
+    fn every_table_shares_the_engines_cache() {
+        let (dir, mut eng) = open_engine();
+        for value in [b"red", b"tan"] {
+            eng.put(b"apple".to_vec(), value.to_vec()).unwrap();
+            eng.flush().unwrap();
+        }
+        // one clone for the engine and one per open table
+        assert_eq!(Arc::strong_count(&eng.block_cache), 3);
+        drop(eng);
+
+        let (mut eng, _) = reopen(&dir);
+        assert_eq!(Arc::strong_count(&eng.block_cache), 3);
+        eng.compact_all(eng.seq).unwrap();
+        assert_eq!(Arc::strong_count(&eng.block_cache), 2);
+    }
+
+    #[test]
+    fn a_scan_does_not_fill_the_cache() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.flush().unwrap();
+        assert_eq!(eng.scan().count(), 1);
+
+        corrupt_first_data_block(&table(&dir, 3));
+        assert!(eng.get(b"apple").is_err());
+    }
+
+    #[test]
+    fn cached_blocks_stay_right_across_flushes_and_a_compaction() {
+        let (_dir, mut eng) = open_engine();
+        // every table has a block at offset 0, so their blocks only differ by file number
+        for value in [b"red", b"tan", b"sky"] {
+            eng.put(b"apple".to_vec(), value.to_vec()).unwrap();
+            eng.flush().unwrap();
+            assert_eq!(eng.get(b"apple").unwrap(), Some(value.to_vec()));
+        }
+        // still reads the oldest table's version
+        assert_eq!(eng.get_at(b"apple", 1).unwrap(), Some(b"red".to_vec()));
+
+        eng.compact_all(eng.seq).unwrap();
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"sky".to_vec()));
     }
 
     #[test]

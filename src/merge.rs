@@ -160,8 +160,8 @@ mod tests {
     use super::*;
     use crate::entry::Entry;
     use crate::keys::SeqNum;
-    use crate::sstable::{SsTableBuilder, SsTableIter, SsTableReader};
-    use crate::test_util::{ikey, rec, val};
+    use crate::sstable::{SsTableBuilder, SsTableIter};
+    use crate::test_util::{ikey, open_reader, rec, val};
     use std::cell::Cell;
     use std::path::Path;
     use std::rc::Rc;
@@ -192,9 +192,7 @@ mod tests {
 
     /// Opens the table at `path` as a merge source
     fn open_table(path: &Path) -> Source {
-        Box::new(SsTableIter::new(Arc::new(
-            SsTableReader::open(path).unwrap(),
-        )))
+        Box::new(SsTableIter::new(Arc::new(open_reader(path).unwrap())))
     }
 
     /// Writes `records` to a table at `path` and returns it as a merge source

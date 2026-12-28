@@ -1,6 +1,7 @@
 //! Small helpers shared by the unit tests
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tempfile::{TempDir, tempdir};
 
@@ -8,6 +9,7 @@ use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
 use crate::log::writer::LogWriter;
 use crate::record::Record;
+use crate::sstable::{BlockCache, SsTableReader, SsTableReaderError};
 
 /// Shorthand for a live [`Entry::Value`] holding `bytes`
 pub(crate) fn val(bytes: &[u8]) -> Entry {
@@ -41,6 +43,12 @@ pub(crate) fn write_log(payloads: &[&[u8]]) -> (TempDir, PathBuf) {
         lw.add_record(payload).unwrap();
     }
     (dir, path)
+}
+
+/// Opens the table at `path` with a cache that never keeps anything, so every block comes off
+/// disk
+pub(crate) fn open_reader(path: &Path) -> Result<SsTableReader, SsTableReaderError> {
+    SsTableReader::open(path, 1, Arc::new(BlockCache::new(0, 1)))
 }
 
 /// A payload whose bytes aren't all the same, so swapped or repeated fragments show up

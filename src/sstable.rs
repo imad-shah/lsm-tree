@@ -70,5 +70,6 @@ mod bloom_filter;
 mod builder;
 mod format;
 mod reader;
+pub(crate) use block_cache::{BlockCache, NUM_SHARDS};
 pub(crate) use builder::{SsTableBuilder, SsTableBuilderError, SsTableMeta};
 pub(crate) use reader::{SsTableIter, SsTableReader, SsTableReaderError};
