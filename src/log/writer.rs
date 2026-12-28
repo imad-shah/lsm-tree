@@ -40,16 +40,16 @@
 //! Note: a record isn't on disk until [`LogWriter::sync`]. Before that the OS can still be
 //! holding it in memory, and a crash loses it
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
+use crate::disk::DiskFile;
 use crate::log::format::{BLOCK_SIZE, HEADER_SIZE, RecordType, encode_fragment};
 
 /// Appends records to a new log file, cut into fragments that never cross a block
 pub(crate) struct LogWriter {
     /// The log file, opened for writing
-    file: File,
+    file: DiskFile,
     /// How far into the current block the next fragment goes. Can be [`BLOCK_SIZE`] right
     /// after a fragment fills a block exactly
     block_offset: usize,
@@ -69,7 +69,7 @@ impl LogWriter {
     /// Returns the error from opening the file, which is `AlreadyExists` if something is
     /// already at `path`
     pub(crate) fn create(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let file = DiskFile::create_new(path)?;
         Ok(Self {
             file,
             block_offset: 0,
@@ -139,7 +139,7 @@ impl LogWriter {
     ///
     /// # Errors
     ///
-    /// Returns the error from `File::sync_data`. That also stops the writer, the same as a
+    /// Returns the error from [`DiskFile::sync_data`]. That also stops the writer, the same as a
     /// failed write
     pub(crate) fn sync(&mut self) -> io::Result<()> {
         self.check_not_failed()?;

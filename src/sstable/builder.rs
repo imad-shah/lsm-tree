@@ -19,13 +19,13 @@
 //!
 //! The [`Footer`] at the end points at the metaindex and index blocks
 
+use crate::disk::DiskFile;
 use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
 use crate::sstable::block::{BlockBuilder, BlockError};
 use crate::sstable::bloom_filter::FilterBuilder;
 use crate::sstable::format::{BlockHandle, Footer, bloom_filter_key};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 /// Errors from building an SSTable
@@ -62,7 +62,7 @@ impl From<BlockError> for SsTableBuilderError {
 /// remove the file
 pub(crate) struct SsTableBuilder {
     /// Where the bytes go, opened in `new` and written to every time a block is cut
-    file: File,
+    file: DiskFile,
     /// Bytes written so far, which is also where the next write starts
     offset: u64,
     /// Collects records until the block is full and needs to be cut
@@ -99,8 +99,7 @@ impl SsTableBuilder {
     /// Returns [`SsTableBuilderError::Io`] if the file can't be created, with kind
     /// `AlreadyExists` if a file is already at `path`
     pub(crate) fn new(path: &Path, block_size_target: usize) -> Result<Self, SsTableBuilderError> {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-
+        let file = DiskFile::create_new(path)?;
         Ok(Self {
             file,
             offset: 0,

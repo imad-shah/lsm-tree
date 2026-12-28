@@ -58,6 +58,7 @@
 //! [`filenames::parse`] tells which file is which
 
 use crate::{
+    disk::{self, DiskFile},
     engine::{
         filenames::{self, CURRENT, CURRENT_TEMP, FileKind, manifest_name},
         version_edit::{FileMeta, VersionEdit, VersionEditDecodeError},
@@ -68,8 +69,8 @@ use crate::{
         writer::LogWriter,
     },
 };
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Errors from [`Manifest::open`] and [`Manifest::append`]
@@ -372,13 +373,14 @@ impl Manifest {
     /// `CURRENT` is replaced in one step, so after a crash it names either the old manifest or
     /// this one. A `CURRENT.tmp` left by an earlier crash is overwritten
     fn set_current(dir: &Path, name: &str) -> io::Result<()> {
-        let mut f = File::create(dir.join(CURRENT_TEMP))?;
+        let mut f = DiskFile::create(&dir.join(CURRENT_TEMP))?;
         f.write_all(format!("{name}\n").as_bytes())?;
         f.sync_all()?;
+
         // the rename is the switch
-        fs::rename(dir.join(CURRENT_TEMP), dir.join(CURRENT))?;
+        disk::rename(&dir.join(CURRENT_TEMP), &dir.join(CURRENT))?;
         // sync the folder so the rename itself survives a crash
-        super::sync_dir(dir)?;
+        disk::sync_dir(dir)?;
         Ok(())
     }
 }

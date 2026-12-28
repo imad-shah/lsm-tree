@@ -101,6 +101,7 @@
 //! Compaction commits the same way a flush does: the old tables are only swapped out once
 //! [`Manifest::append`] saves the edit, and they're deleted after that
 
+use crate::disk;
 use crate::entry::Entry;
 use crate::keys::{InternalKey, SeqNum};
 use crate::log::reader::{LogReader, LogReaderError};
@@ -116,7 +117,7 @@ use crate::write_batch::{WriteBatch, WriteBatchDecodeError};
 use filenames::{FileKind, table_name, wal_name};
 use manifest::{Manifest, ManifestError, ManifestOpen};
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -446,7 +447,7 @@ impl Engine {
         })?;
         // a batch can still be only in the os cache here. if a power loss dropped it later on,
         // the writes after it would look like they follow a gap
-        File::open(&wal_file)?.sync_all()?;
+        disk::sync_file(&wal_file)?;
         for record in reader {
             let bytes = match record {
                 Ok(bytes) => bytes,
@@ -916,7 +917,7 @@ impl Engine {
         number: u64,
     ) -> Result<SsTableHandle, EngineError> {
         let meta = builder.finish()?;
-        sync_dir(&self.dir)?;
+        disk::sync_dir(&self.dir)?;
         Self::open_table(&self.dir, FileMeta::new(number, 0, meta), &self.block_cache)
     }
 
@@ -1037,16 +1038,8 @@ impl Engine {
 fn delete_all(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, io::Error)> {
     paths
         .into_iter()
-        .filter_map(|path| fs::remove_file(&path).err().map(|e| (path, e)))
+        .filter_map(|path| disk::remove_file(&path).err().map(|e| (path, e)))
         .collect()
-}
-
-/// Syncs the folder `dir` itself, so a file just created or renamed in it survives a crash
-///
-/// Syncing a file only saves its contents. The folder holds the name that points at it, so
-/// it needs its own sync
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
 }
 
 /// Creates the folder `dir` and any missing folders above it, so that they all survive a crash
@@ -1072,14 +1065,14 @@ fn create_dir_synced(dir: &Path) -> io::Result<()> {
         .collect();
     fs::create_dir_all(dir)?;
     for path in missing {
-        sync_dir(parent_dir(path))?;
+        disk::sync_dir(parent_dir(path))?;
     }
     Ok(())
 }
 
 /// The folder that holds `path`, which is the one to sync after creating `path`
 ///
-/// [`Path::parent`] of a bananae name like `apple` is an empty path, and that can't be opened. So
+/// [`Path::parent`] of a bare name like `apple` is an empty path, and that can't be opened. So
 /// this gives back `.` instead, the working directory
 fn parent_dir(path: &Path) -> &Path {
     match path.parent() {

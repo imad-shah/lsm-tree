@@ -9,6 +9,7 @@
 //! disk until the caller deletes it, once the manifest's `log_number` has moved past it
 
 use crate::{
+    disk,
     engine::filenames::wal_name,
     keys::SeqNum,
     log::writer::LogWriter,
@@ -66,7 +67,7 @@ impl Wal {
         let path = dir.join(wal_name(number));
         let mut writer = LogWriter::create(&path)?;
         writer.sync()?;
-        super::sync_dir(dir)?;
+        disk::sync_dir(dir)?;
 
         Ok(Self {
             dir: dir.to_path_buf(),
