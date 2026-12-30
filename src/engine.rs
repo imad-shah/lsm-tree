@@ -128,6 +128,7 @@ use wal::{Wal, WalError};
 #[cfg(test)]
 mod crash_tests;
 mod filenames;
+mod levels;
 mod manifest;
 mod version_edit;
 mod wal;
