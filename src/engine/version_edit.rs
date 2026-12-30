@@ -81,7 +81,7 @@ impl From<codec::Truncated> for VersionEditDecodeError {
 pub(crate) struct FileMeta {
     /// Tells you which file, so a `file_number` of 5 means `000005.sst`
     pub(crate) file_number: u64,
-    /// Always 0 until leveled compaction
+    /// Which level it's in. A flushed table starts at 0
     pub(crate) level: u8,
     /// Size of the file in bytes, which open will check against the file on disk
     pub(crate) file_size: u64,
@@ -112,6 +112,12 @@ impl FileMeta {
             min_seq: meta.min_seq,
             max_seq: meta.max_seq,
         }
+    }
+
+    /// Whether `user_key` falls inside the table's key range.
+    pub(crate) fn covers(&self, user_key: &[u8]) -> bool {
+        self.smallest.user_key.as_slice() <= user_key
+            && user_key <= self.largest.user_key.as_slice()
     }
 
     /// Appends the fields to `buf` in the order they're declared, without a tag
@@ -299,6 +305,17 @@ mod tests {
                 file_number: 4,
             }],
             ..flush_of_5()
+        }
+    }
+
+    #[test]
+    fn a_table_covers_both_ends_of_its_range_and_everything_between() {
+        let meta = flush_of_5().new_files.remove(0);
+        for key in ["banana", "banana2", "fig", "plum"] {
+            assert!(meta.covers(key.as_bytes()), "{key}");
+        }
+        for key in ["", "apple", "banan", "plum2", "zebra"] {
+            assert!(!meta.covers(key.as_bytes()), "{key}");
         }
     }
 
