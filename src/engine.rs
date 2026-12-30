@@ -19,8 +19,8 @@
 //! and opens it again. Then it moves new writes to a fresh WAL, and saves the table and the
 //! new `log_number` with [`Manifest::append`] as one edit. That append is the commit point.
 //! Once it's done, the table can join the list and the memtable can be cleared. The older WALs
-//! are deleted last, since the table now holds everything they had. Tables are kept oldest
-//! first, and every table only holds seqs higher than the ones before it
+//! are deleted last, since the table now holds everything they had. The table joins level 0 as
+//! the newest one, and [`Levels`] keeps track of every table
 //!
 //! Anything that fails before the commit point leaves the tables and the memtable as they
 //! were. The table it was writing to becomes a leftover, which the next open deletes. A retry
@@ -56,7 +56,7 @@
 //!
 //! Reads come in two shapes:
 //!
-//! - [`Engine::get_at`] checks the memtable, then each table from newest to oldest, and
+//! - [`Engine::get_at`] checks the memtable, then [`Levels`] from newest to oldest, and
 //!   stops at the first version with `seq <= read_seq`. Newer sources always hold newer
 //!   seqs, so the first hit is the answer
 //! - [`Engine::scan_at`] merges the memtable and every table with [`MergeIterator`],
@@ -115,6 +115,7 @@ use crate::sstable::{
 use crate::visible::Visible;
 use crate::write_batch::{WriteBatch, WriteBatchDecodeError};
 use filenames::{FileKind, table_name, wal_name};
+use levels::{Levels, LevelsError};
 use manifest::{Manifest, ManifestError, ManifestOpen};
 use std::collections::HashSet;
 use std::fs;
@@ -144,8 +145,8 @@ const BLOCK_CACHE_SIZE_LIMIT: usize = 32 * 1024 * 1024;
 pub(crate) struct Engine {
     /// Takes every write until the next flush
     memtable: MemTable,
-    /// Flushed and compacted tables
-    sstables: Vec<SsTableHandle>,
+    /// Flushed and compacted tables, grouped by level
+    sstables: Levels,
     /// The last sequence number handed out. `0` means nothing has been written yet
     seq: SeqNum,
     /// The data folder, which holds every table and the manifest
@@ -187,6 +188,8 @@ pub(crate) enum EngineError {
     Build(SsTableBuilderError),
     /// The manifest couldn't be opened, or an edit couldn't be saved to it
     Manifest(ManifestError),
+    /// The live tables don't fit into levels, like when two tables in level 1 overlap
+    Levels(LevelsError),
     /// A live table's size couldn't be checked, or the data folder couldn't be synced
     Io(io::Error),
     /// A WAL couldn't be created, written, or synced
@@ -247,6 +250,12 @@ pub(crate) enum EngineError {
 impl From<WalError> for EngineError {
     fn from(value: WalError) -> Self {
         Self::Wal(value)
+    }
+}
+
+impl From<LevelsError> for EngineError {
+    fn from(value: LevelsError) -> Self {
+        Self::Levels(value)
     }
 }
 
@@ -345,6 +354,7 @@ impl Engine {
     /// - [`EngineError::Io`] if a live table's size can't be checked, or the WALs can't be
     ///   listed or synced
     /// - [`EngineError::Read`] if a live table can't be opened
+    /// - [`EngineError::Levels`] if the live tables don't fit into levels
     /// - [`EngineError::MissingWal`] if the WAL at `log_number` isn't in the folder
     /// - [`EngineError::WalRead`] or [`EngineError::WalDecode`] if a WAL can't be read or is
     ///   damaged
@@ -362,6 +372,7 @@ impl Engine {
             let handle = Engine::open_table(dir, meta.clone(), &block_cache)?;
             sstables.push(handle);
         }
+        let sstables = Levels::from_tables(sstables)?;
         let path = dir.to_path_buf();
         let mut eng = Engine {
             dir: path,
@@ -751,22 +762,16 @@ impl Engine {
             None => {}
         }
 
-        // 2. not in memtable so start checking sstables newest to oldest, first
-        // match with a version <= read_seq is a hit
-        let ikey = InternalKey {
+        // 2. not in the memtable, so ask the tables. a tombstone means the key was deleted, so
+        // it's the same as not finding it
+        let target = InternalKey {
             user_key: key.to_vec(),
             seq: read_seq,
         };
-        for handle in self.sstables.iter().rev() {
-            let got = handle.reader.get(&ikey)?;
-            match got {
-                Some(Entry::Value(v)) => return Ok(Some(v)),
-                Some(Entry::Tombstone) => return Ok(None),
-                None => continue,
-            }
+        match self.sstables.get(&target)? {
+            Some(Entry::Value(v)) => Ok(Some(v)),
+            Some(Entry::Tombstone) | None => Ok(None),
         }
-        // 3. target could not be found anywhere
-        Ok(None)
     }
 
     /// Iterates over every live `(key, value)` pair at the last sequence number handed out
@@ -865,7 +870,7 @@ impl Engine {
             ..Default::default()
         };
         self.manifest.append(edit, self.seq)?;
-        self.sstables.push(handle);
+        self.sstables.push_flushed(handle);
         self.memtable = MemTable::new();
         let cleanup_failures = self.cleanup_old_wals(new_log_number);
         Ok(FlushOutcome { cleanup_failures })
@@ -970,8 +975,9 @@ impl Engine {
             new_files: output.iter().map(|h| h.meta.clone()).collect(),
             ..Default::default()
         };
+        let levels = Levels::from_tables(output.into_iter().collect())?;
         self.manifest.append(edit, self.seq)?;
-        let old = mem::replace(&mut self.sstables, output.into_iter().collect());
+        let old = mem::replace(&mut self.sstables, levels);
         Ok(self.remove_files(old))
     }
 
@@ -1020,7 +1026,7 @@ impl Engine {
     }
 
     /// Deletes the file behind each of `old`, and lists the ones that couldn't be deleted
-    fn remove_files(&self, old: Vec<SsTableHandle>) -> CompactionOutcome {
+    fn remove_files(&self, old: Levels) -> CompactionOutcome {
         let paths = old.iter().map(|h| self.table_path(h.meta.file_number));
         CompactionOutcome {
             cleanup_failures: delete_all(paths),
@@ -1218,9 +1224,40 @@ mod tests {
             .collect()
     }
 
-    /// The file numbers of the engine's tables, oldest first
+    /// Every table the engine reads from
+    fn live_tables(eng: &Engine) -> Vec<&SsTableHandle> {
+        eng.sstables.iter().collect()
+    }
+
+    /// The file numbers of the engine's tables. Tables in level 0 go from oldest to newest
     fn table_numbers(eng: &Engine) -> Vec<u64> {
-        eng.sstables.iter().map(|h| h.meta.file_number).collect()
+        live_tables(eng)
+            .iter()
+            .map(|h| h.meta.file_number)
+            .collect()
+    }
+
+    /// Moves table `file_number` from level 0 to `level`, but only in the manifest. The engine
+    /// has to be reopened to see it
+    fn move_in_manifest(eng: &mut Engine, file_number: u64, level: u8) {
+        let mut meta = eng
+            .manifest
+            .files()
+            .iter()
+            .find(|f| f.file_number == file_number)
+            .unwrap()
+            .clone();
+        assert_eq!(meta.level, 0);
+        meta.level = level;
+        let edit = VersionEdit {
+            deleted_files: vec![DeletedFile {
+                level: 0,
+                file_number,
+            }],
+            new_files: vec![meta],
+            ..Default::default()
+        };
+        eng.manifest.append(edit, eng.seq).unwrap();
     }
 
     /// The names of every file in `dir`, sorted
@@ -1605,14 +1642,12 @@ mod tests {
             ]
         );
         // what the manifest holds for each table matches the file on disk
-        for handle in &eng.sstables {
+        for handle in live_tables(&eng) {
             let path = table(&dir, handle.meta.file_number);
             assert_eq!(fs::metadata(path).unwrap().len(), handle.meta.file_size);
         }
-        assert_eq!(
-            eng.manifest.files(),
-            [eng.sstables[0].meta.clone(), eng.sstables[1].meta.clone()]
-        );
+        let metas: Vec<_> = live_tables(&eng).iter().map(|h| h.meta.clone()).collect();
+        assert_eq!(eng.manifest.files(), metas);
     }
 
     #[test]
@@ -1620,7 +1655,7 @@ mod tests {
         let (dir, mut eng) = open_engine();
 
         eng.flush().unwrap();
-        assert!(eng.sstables.is_empty());
+        assert!(live_tables(&eng).is_empty());
         assert_eq!(names_in(&dir), ["CURRENT", "MANIFEST-000001"]);
 
         eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
@@ -1754,7 +1789,7 @@ mod tests {
                 model.insert(k, value);
             }
         }
-        assert!(eng.sstables.len() > 3);
+        assert!(live_tables(&eng).len() > 3);
         let want: Vec<_> = model.into_iter().collect();
         assert_eq!(scan_at(&eng, eng.seq), want);
         drop(eng);
@@ -1881,11 +1916,13 @@ mod tests {
     #[test]
     fn compact_all_with_no_tables_writes_nothing() {
         let (dir, mut eng) = open_engine();
+        let edits = manifest_edits(&dir);
 
         let outcome = eng.compact_all(0).unwrap();
         assert!(outcome.cleanup_failures.is_empty());
-        assert!(eng.sstables.is_empty());
+        assert!(live_tables(&eng).is_empty());
         assert_eq!(names_in(&dir), ["CURRENT", "MANIFEST-000001"]);
+        assert_eq!(manifest_edits(&dir), edits);
     }
 
     #[test]
@@ -1898,7 +1935,7 @@ mod tests {
 
         let outcome = eng.compact_all(2).unwrap();
         assert!(outcome.cleanup_failures.is_empty());
-        assert!(eng.sstables.is_empty());
+        assert!(live_tables(&eng).is_empty());
         assert!(eng.manifest.files().is_empty());
         // table 3 is gone, and number 5 was taken but no file was written for it.
         // wal 4 is the active wal
@@ -2301,7 +2338,7 @@ mod tests {
         let (dir, mut eng) = open_engine();
         eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
         eng.flush().unwrap();
-        let size = eng.sstables[0].meta.file_size;
+        let size = live_tables(&eng)[0].meta.file_size;
         drop(eng);
         let mut bytes = fs::read(table(&dir, 3)).unwrap();
         bytes.push(0);
@@ -2317,6 +2354,53 @@ mod tests {
             "got {:?}",
             result.as_ref().err()
         );
+    }
+
+    #[test]
+    fn a_reopen_reads_level_0_before_deeper_levels() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"50".to_vec(), b"old".to_vec()).unwrap();
+        eng.flush().unwrap();
+        let old = table_numbers(&eng)[0];
+        eng.put(b"50".to_vec(), b"new".to_vec()).unwrap();
+        eng.flush().unwrap();
+        // the move puts the old table last in the manifest, so its order can't be trusted
+        move_in_manifest(&mut eng, old, 1);
+        assert_eq!(eng.manifest.files().last().unwrap().file_number, old);
+        drop(eng);
+
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.get(b"50").unwrap(), Some(b"new".to_vec()));
+        assert_eq!(eng.get_at(b"50", 1).unwrap(), Some(b"old".to_vec()));
+    }
+
+    #[test]
+    fn overlapping_tables_in_level_1_fail_open_and_nothing_is_deleted() {
+        let (dir, mut eng) = open_engine();
+        for value in [b"old", b"new"] {
+            eng.put(b"50".to_vec(), value.to_vec()).unwrap();
+            eng.flush().unwrap();
+        }
+        let numbers = table_numbers(&eng);
+        for &number in &numbers {
+            move_in_manifest(&mut eng, number, 1);
+        }
+        drop(eng);
+        // a leftover that a working open would delete
+        fs::write(table(&dir, 90), b"leftover").unwrap();
+
+        let result = Engine::open(dir.path());
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::Levels(LevelsError::Overlap { level: 1, .. }))
+            ),
+            "got {:?}",
+            result.as_ref().err()
+        );
+        for number in [numbers[0], numbers[1], 90] {
+            assert!(table(&dir, number).exists(), "table {number}");
+        }
     }
 
     #[test]
@@ -2551,7 +2635,7 @@ mod tests {
         drop(eng);
 
         let (eng, _) = reopen(&dir);
-        assert!(eng.sstables.is_empty());
+        assert!(live_tables(&eng).is_empty());
         assert_eq!(eng.seq, 1);
         assert_eq!(scan_at(&eng, 1), [kv(b"a", b"1")]);
     }
@@ -2989,7 +3073,7 @@ mod tests {
         ));
         assert_eq!(fs::read(&taken).unwrap(), b"taken");
         assert_eq!(manifest_edits(&dir), edits);
-        assert!(eng.sstables.is_empty());
+        assert!(live_tables(&eng).is_empty());
         assert_eq!(eng.wal.as_ref().unwrap().number(), old);
         assert_eq!(eng.get(b"a").unwrap(), Some(b"1".to_vec()));
         fs::remove_file(taken).unwrap();
@@ -3010,7 +3094,7 @@ mod tests {
         let new = eng.wal.as_ref().unwrap().number();
         assert!(new > old);
         assert_eq!(eng.manifest.log_number(), Some(old));
-        assert!(eng.sstables.is_empty());
+        assert!(live_tables(&eng).is_empty());
         assert!(!eng.memtable.is_empty());
         let old_bytes = fs::read(wal_path(&dir, old)).unwrap();
         eng.put(b"a".to_vec(), b"new".to_vec()).unwrap();
@@ -3019,7 +3103,7 @@ mod tests {
         drop(eng);
 
         let (eng, _) = reopen(&dir);
-        assert!(eng.sstables.is_empty());
+        assert!(live_tables(&eng).is_empty());
         assert_eq!(eng.get_at(b"a", 1).unwrap(), Some(b"old".to_vec()));
         assert_eq!(eng.get(b"a").unwrap(), Some(b"new".to_vec()));
         assert_eq!(eng.seq, 2);
@@ -3084,7 +3168,7 @@ mod tests {
         assert!(wal_path(&dir, next).is_file());
         if torn {
             assert_eq!(eng.manifest.log_number(), Some(first));
-            assert!(eng.sstables.is_empty());
+            assert!(live_tables(&eng).is_empty());
             assert_eq!(eng.memtable.iter().count(), 2);
             assert!(old_path.is_file());
             assert!(!table(&dir, table_id).exists());
@@ -3166,7 +3250,7 @@ mod tests {
         assert_eq!(names_in(&dir), before);
         assert_eq!(fs::read(taken).unwrap(), b"taken");
         assert_eq!(eng.get(b"k").unwrap(), Some(b"v".to_vec()));
-        assert!(eng.sstables.is_empty());
+        assert!(live_tables(&eng).is_empty());
     }
 
     #[test]
