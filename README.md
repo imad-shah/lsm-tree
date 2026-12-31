@@ -20,6 +20,7 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     ├── disk.rs
     ├── disk/
     │   ├── crash.rs
+    │   ├── faults.rs
     │   └── recorder.rs
     │
     ├── engine.rs

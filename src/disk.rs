@@ -4,12 +4,15 @@
 //! something that isn't open for writing.
 //!
 //! Each one only calls the matching function in [`std::fs`]. In test builds it also adds the change
-//! to the `recorder`, so a crash test can see every change in the order it happened.
+//! to the `recorder`, so a crash test can see every change in the order it happened, and `faults` can
+//! make it fail.
 //!
 //! Reads don't change anything, so they use [`std::fs`] directly.
 
 #[cfg(test)]
 pub(crate) mod crash;
+#[cfg(test)]
+pub(crate) mod faults;
 #[cfg(test)]
 pub(crate) mod recorder;
 
@@ -36,9 +39,13 @@ impl DiskFile {
     ///
     /// Returns an `AlreadyExists` error if something is already there
     pub(crate) fn create_new(path: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        let planned = faults::start()?;
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         #[cfg(test)]
         record(DiskOp::Create(path.to_path_buf()));
+        #[cfg(test)]
+        planned.finish()?;
         Ok(Self {
             file,
             #[cfg(test)]
@@ -48,9 +55,13 @@ impl DiskFile {
 
     /// Creates a file at `path`, or empties the one that's already there
     pub(crate) fn create(path: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        let planned = faults::start()?;
         let file = File::create(path)?;
         #[cfg(test)]
         record(DiskOp::Create(path.to_path_buf()));
+        #[cfg(test)]
+        planned.finish()?;
         Ok(Self {
             file,
             #[cfg(test)]
@@ -60,56 +71,82 @@ impl DiskFile {
 
     /// Writes all of `bytes` after the ones written so far
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        let planned = faults::start()?;
+        #[cfg(test)]
+        let bytes = planned.cut(bytes);
         self.file.write_all(bytes)?;
         #[cfg(test)]
         record(DiskOp::Write {
             path: self.path.clone(),
             bytes: bytes.to_vec(),
         });
+        #[cfg(test)]
+        planned.finish()?;
         Ok(())
     }
 
     /// Syncs the file's bytes and all of its metadata
     pub(crate) fn sync_all(&self) -> io::Result<()> {
+        #[cfg(test)]
+        let planned = faults::start()?;
         self.file.sync_all()?;
         #[cfg(test)]
         record(DiskOp::SyncFile(self.path.clone()));
+        #[cfg(test)]
+        planned.finish()?;
         Ok(())
     }
 
     /// Syncs the file's bytes and its length, and skips metadata a reader doesn't need
     pub(crate) fn sync_data(&self) -> io::Result<()> {
+        #[cfg(test)]
+        let planned = faults::start()?;
         self.file.sync_data()?;
         #[cfg(test)]
         record(DiskOp::SyncFile(self.path.clone()));
+        #[cfg(test)]
+        planned.finish()?;
         Ok(())
     }
 }
 
 /// Renames `from` to `to`, replacing `to` if it exists
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    let planned = faults::start()?;
     fs::rename(from, to)?;
     #[cfg(test)]
     record(DiskOp::Rename {
         from: from.to_path_buf(),
         to: to.to_path_buf(),
     });
+    #[cfg(test)]
+    planned.finish()?;
     Ok(())
 }
 
 /// Deletes the file at `path`
 pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    let planned = faults::start()?;
     fs::remove_file(path)?;
     #[cfg(test)]
     record(DiskOp::Remove(path.to_path_buf()));
+    #[cfg(test)]
+    planned.finish()?;
     Ok(())
 }
 
 /// Syncs a file that was written earlier and isn't open for writing anymore
 pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    let planned = faults::start()?;
     File::open(path)?.sync_all()?;
     #[cfg(test)]
     record(DiskOp::SyncFile(path.to_path_buf()));
+    #[cfg(test)]
+    planned.finish()?;
     Ok(())
 }
 
@@ -118,9 +155,13 @@ pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
 /// Syncing a file only saves its contents. The folder holds the name that points at it, so
 /// it needs its own sync
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    let planned = faults::start()?;
     File::open(dir)?.sync_all()?;
     #[cfg(test)]
     record(DiskOp::SyncDir(dir.to_path_buf()));
+    #[cfg(test)]
+    planned.finish()?;
     Ok(())
 }
 
