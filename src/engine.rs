@@ -18,9 +18,8 @@
 //! [`Engine::flush`] writes the memtable out as a new SSTable, syncs it and the data folder,
 //! and opens it again. Then it moves new writes to a fresh WAL, and saves the table and the
 //! new `log_number` with [`Manifest::append`] as one edit. That append is the commit point.
-//! Once it's done, the table can join the list and the memtable can be cleared. The older WALs
-//! are deleted last, since the table now holds everything they had. The table joins level 0 as
-//! the newest one, and [`Levels`] keeps track of every table
+//! Once it's done, the table joins level 0 in [`Levels`] as the newest one, and the memtable can
+//! be cleared. The older WALs are deleted last, since the table now holds everything they had
 //!
 //! Anything that fails before the commit point leaves the tables and the memtable as they
 //! were. The table it was writing to becomes a leftover, which the next open deletes. A retry
@@ -66,18 +65,20 @@
 //! wasn't used recently. Scans and compactions use the blocks that are in it, but don't add
 //! any. Otherwise one big scan would push out the blocks that lookups keep using
 //!
-//! [`Engine::compact_all`] merges every table into one and drops the versions no reader
-//! can reach anymore. `oldest_live` is the oldest snapshot still in use, so every reader
-//! is at or above it (a watermark). For each user key, from newest to oldest:
+//! [`Engine::compact`] merges a few chosen tables into new ones in one level, and drops the
+//! versions no reader can reach anymore. [`Engine::compact_all`] does that with every table
+//!
+//! `oldest_live` is the oldest snapshot still in use, so every reader is at or above it (a
+//! watermark). For each user key, from newest to oldest:
 //!
 //! - versions above `oldest_live` are kept, since a snapshot above it might still read one
 //! - the newest version at or below `oldest_live` is kept if it's a value. That's what
 //!   every reader at the watermark or above sees, unless a newer version hides it
-//! - if that version is a tombstone it's dropped too. This compaction covers every table,
-//!   so there's nothing older left for it to hide
+//! - if that version is a tombstone, it's only kept while a table deeper than the output level
+//!   covers the key. It could be hiding an older value there
 //! - everything older than that is dropped, since no reader can reach it
 //!
-//! Example: with `oldest_live = 7`:
+//! Example: with `oldest_live = 7`, and no deeper tables:
 //!
 //! ```text
 //! input                   what happens
@@ -95,11 +96,12 @@
 //! ```
 //!
 //! Notice that banana@6 was not propagated. Although it was the `settled_key`,
-//! it was a tombstone, so it is not visible at this snapshot. We still mark it,
+//! it was a tombstone with nothing deeper to hide, so it isn't needed anymore. We still mark it,
 //! because it should shadow all older versions of banana
 //!
-//! Compaction commits the same way a flush does: the old tables are only swapped out once
-//! [`Manifest::append`] saves the edit, and they're deleted after that
+//! Compaction commits the same way a flush does. The new tables are written and synced first.
+//! Then [`Manifest::append`] saves one edit that swaps the old tables for the new ones, and the
+//! old files are deleted after that
 
 use crate::disk;
 use crate::entry::Entry;
@@ -115,17 +117,18 @@ use crate::sstable::{
 use crate::visible::Visible;
 use crate::write_batch::{WriteBatch, WriteBatchDecodeError};
 use filenames::{FileKind, table_name, wal_name};
-use levels::{Levels, LevelsError};
+use levels::{Levels, LevelsError, NUM_LEVELS};
 use manifest::{Manifest, ManifestError, ManifestOpen};
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use version_edit::{DeletedFile, FileMeta, VersionEdit};
 use wal::{Wal, WalError};
 
+#[cfg(test)]
+mod compaction_tests;
 #[cfg(test)]
 mod crash_tests;
 mod filenames;
@@ -138,6 +141,8 @@ mod wal;
 const BLOCK_SIZE_TARGET: usize = 4096;
 /// How big the memtable can get before the next write flushes it
 const MEMTABLE_SIZE_LIMIT: usize = 64 * 1024 * 1024;
+/// How big a compacted table can get before the next user key starts a new one
+const TABLE_SIZE_TARGET: u64 = 64 * 1024 * 1024;
 /// How many bytes of data blocks to keep in memory, shared by every table
 const BLOCK_CACHE_SIZE_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -160,6 +165,8 @@ pub(crate) struct Engine {
     stopped: Option<io::ErrorKind>,
     /// Size limit of [`MemTable`] before it gets flushed
     memtable_limit: usize,
+    /// Size a compacted table is cut at, see [`Engine::compact`]
+    table_size_target: u64,
     /// Recently used data blocks from every table. Each open table holds a clone of this
     /// [`Arc`], so they all use the same cache
     block_cache: Arc<BlockCache>,
@@ -171,6 +178,10 @@ pub(crate) struct Engine {
 /// Cloning it only bumps a counter, and the reader is freed once the last clone is
 /// dropped. Each scan gives its [`SsTableIter`] its own clone, since a merge [`Source`]
 /// has to own what it reads
+///
+/// That also makes the whole handle cheap to clone. A compaction builds its new [`Levels`] out
+/// of clones, so the engine still has the old ones if something fails
+#[derive(Clone)]
 pub(crate) struct SsTableHandle {
     /// What the manifest knows about the table, including its file number
     meta: FileMeta,
@@ -309,7 +320,7 @@ pub(crate) struct TornWal {
     offset: u64,
 }
 
-/// What [`Engine::compact_all`] reports once the new table is in place
+/// What [`Engine::compact`] reports once the new tables are in place
 ///
 /// Failing to delete an old file doesn't undo the compaction, since the engine already
 /// reads from the new table. So those failures are reported here instead of as an error
@@ -383,6 +394,7 @@ impl Engine {
             wal: None,
             stopped: None,
             memtable_limit: MEMTABLE_SIZE_LIMIT,
+            table_size_target: TABLE_SIZE_TARGET,
             block_cache,
         };
         let mut torn_wals = Vec::new();
@@ -810,19 +822,9 @@ impl Engine {
             .collect();
 
         // the merge doesn't care about source order, so the memtable can go last
-        let mut sources = self.table_sources();
+        let mut sources = table_sources(self.sstables.iter());
         sources.push(Box::new(records.into_iter().map(Ok)));
         MergeIterator::new(sources)
-    }
-
-    /// One merge source per table, each holding its own clone of the table's reader
-    fn table_sources(&self) -> Vec<Source> {
-        self.sstables
-            .iter()
-            // `as Source` cast because `map` won't turn a `Box<SsTableIter>` into
-            // the boxed trait object
-            .map(|h| Box::new(SsTableIter::new(Arc::clone(&h.reader))) as Source)
-            .collect()
     }
 
     /// Writes the memtable to a new sstable, saves it in the manifest, then starts a fresh
@@ -862,7 +864,7 @@ impl Engine {
         for (key, entry) in self.memtable.iter() {
             builder.add(key, entry)?;
         }
-        let handle = self.finish_table(builder, file_number)?;
+        let handle = self.finish_table(builder, file_number, 0)?;
         let new_log_number = self.rotate_for_flush()?;
         let edit = VersionEdit {
             new_files: vec![handle.meta.clone()],
@@ -908,11 +910,10 @@ impl Engine {
         delete_all(paths)
     }
 
-    /// Finishes the sstable that `builder` is writing as table `number`, then opens it for
+    /// Finishes the sstable that `builder` is writing as table `file_number`, then opens it for
     /// reading
     ///
-    /// The data folder is synced in between, so the new file's name survives a crash too.
-    /// Shared by [`Engine::flush`] and [`Engine::write_compacted`]
+    /// The data folder is synced in between, so the new file's name survives a crash too
     ///
     /// # Errors
     ///
@@ -922,115 +923,177 @@ impl Engine {
     fn finish_table(
         &self,
         builder: SsTableBuilder,
-        number: u64,
+        file_number: u64,
+        level: u8,
     ) -> Result<SsTableHandle, EngineError> {
         let meta = builder.finish()?;
         disk::sync_dir(&self.dir)?;
-        Self::open_table(&self.dir, FileMeta::new(number, 0, meta), &self.block_cache)
+        Self::open_table(
+            &self.dir,
+            FileMeta::new(file_number, level, meta),
+            &self.block_cache,
+        )
     }
 
-    /// Merges every sstable into one new sstable, saves the swap in the manifest, then
-    /// deletes the old files
+    /// Merges the tables in `file_numbers` into new tables in `output_level`, saves the swap in
+    /// the manifest, then deletes the old files
     ///
-    /// [`GarbageCollector`] decides which versions are kept, see the module docs for the
-    /// rules. The memtable isn't touched. If nothing is kept, no file is written and the
-    /// engine ends up with no tables
+    /// The tables can come from different levels, and every other table stays as it is. Choosing
+    /// nothing does nothing.
     ///
-    /// The old tables are only swapped out once [`Manifest::append`] saves the edit. So on
-    /// any error the engine and the old files stay as they were, though the new table can be
-    /// left in the folder until the next open deletes it
+    /// Versions that no reader at `oldest_live` or above can see are dropped. A tombstone
+    /// also has to stay while a table deeper than `output_level` covers its key,
+    /// since it could be hiding an older value there.
     ///
-    /// Deleting the old files comes last, in [`Engine::remove_files`], and any that fail
-    /// are listed in the returned [`CompactionOutcome`]
+    /// Once a new table reaches `table_size_target`, the next user key starts another one. All
+    /// versions of a user key stay in the same table, even if that makes it bigger.
+    ///
+    /// The caller has to choose inputs that are safe to move. Leaving out a table in
+    /// `output_level` that overlaps the new ones is caught, and returned as
+    /// [`EngineError::Levels`]
+    ///
+    /// Every file number has to be a live table, and `output_level` can't be 0. That's only
+    /// checked in debug builds
+    ///
+    /// On any error the engine still uses the old tables. New ones can be left in the folder
+    /// until the next open deletes them
     ///
     /// # Errors
     ///
     /// - [`EngineError::Stopped`] if an earlier WAL write failed
-    /// - [`EngineError::Read`] if an old table can't be read, or the new one can't be
-    ///   opened again
-    /// - [`EngineError::Build`] if the new table can't be written, including when a file
-    ///   is already where it goes
+    /// - [`EngineError::Read`] if an old table can't be read, or a new one can't be opened again
+    /// - [`EngineError::Build`] if a new table can't be written
     /// - [`EngineError::Io`] if the data folder can't be synced
+    /// - [`EngineError::Levels`] if the new tables would overlap others in `output_level`, or
+    ///   there's no such level
     /// - [`EngineError::Manifest`] if the edit can't be saved
-    pub(crate) fn compact_all(
+    fn compact(
         &mut self,
+        file_numbers: &[u64],
+        output_level: u8,
         oldest_live: SeqNum,
     ) -> Result<CompactionOutcome, EngineError> {
+        debug_assert!(output_level > 0, "level 0 is only for flushes");
         self.check_running()?;
-        if self.sstables.is_empty() {
+        if file_numbers.is_empty() {
             return Ok(CompactionOutcome::default());
         }
-        let file_number = self.manifest.take_file_number()?;
-        // if this fails, self.sstables and the old files are left as they were
-        let output = self.write_compacted(file_number, oldest_live)?;
+        // gather all tables that are going to be affected by the compaction (`chosen`),
+        // and all that aren't (`kept`)
+        let (chosen, kept): (Vec<_>, Vec<_>) = self
+            .sstables
+            .iter()
+            .cloned()
+            .partition(|h| file_numbers.contains(&h.meta.file_number));
+        debug_assert_eq!(
+            chosen.len(),
+            file_numbers.len(),
+            "every input has to be a live table"
+        );
+        let records = MergeIterator::new(table_sources(chosen.iter()));
+        let new_tables = self.write_compacted(records, output_level, oldest_live)?;
         let edit = VersionEdit {
-            deleted_files: self
-                .sstables
+            deleted_files: chosen
                 .iter()
                 .map(|h| DeletedFile {
                     level: h.meta.level,
                     file_number: h.meta.file_number,
                 })
                 .collect(),
-            new_files: output.iter().map(|h| h.meta.clone()).collect(),
+            new_files: new_tables.iter().map(|h| h.meta.clone()).collect(),
             ..Default::default()
         };
-        let levels = Levels::from_tables(output.into_iter().collect())?;
+        // this can fail, so it has to come before the append
+        let levels = Levels::from_tables(kept.into_iter().chain(new_tables).collect())?;
         self.manifest.append(edit, self.seq)?;
-        let old = mem::replace(&mut self.sstables, levels);
-        Ok(self.remove_files(old))
+        self.sstables = levels;
+        let paths = chosen.iter().map(|h| self.table_path(h.meta.file_number));
+        Ok(CompactionOutcome {
+            cleanup_failures: delete_all(paths),
+        })
     }
 
-    /// Writes every version the [`GarbageCollector`] keeps into new table `number`, then
-    /// opens it with [`Engine::finish_table`]
+    /// Compacts every table into the deepest level that's active, level 1 if none are.
     ///
-    /// Returns `None` if nothing was kept. The builder is only created once the first
-    /// record is kept, because an sstable can't be empty
+    /// The engine never needs this by itself. It's for freeing space right away, like after
+    /// deleting most of the data
     ///
     /// # Errors
     ///
-    /// Same as [`Engine::compact_all`]
-    fn write_compacted(
-        &self,
-        number: u64,
+    /// Same as [`Engine::compact`]
+    pub(crate) fn compact_all(
+        &mut self,
         oldest_live: SeqNum,
-    ) -> Result<Option<SsTableHandle>, EngineError> {
-        let mut gc = GarbageCollector::new(oldest_live);
-        let mut builder: Option<SsTableBuilder> = None;
-        for record in self.merged_sstables() {
+    ) -> Result<CompactionOutcome, EngineError> {
+        let output_level = self.sstables.deepest_level().unwrap_or(0).max(1);
+        let file_numbers: Vec<u64> = self.sstables.iter().map(|h| h.meta.file_number).collect();
+        self.compact(&file_numbers, output_level as u8, oldest_live)
+    }
+
+    /// Writes every record of `records` that the [`GarbageCollector`] keeps into new tables in
+    /// `output_level`, and opens each one with [`Engine::finish_table`]
+    ///
+    /// Nothing is saved in the manifest yet. A table is only started once there's a record to
+    /// put in it, because an sstable can't be empty
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Engine::compact`], except that it never returns [`EngineError::Levels`] or
+    /// [`EngineError::Stopped`]
+    fn write_compacted(
+        &mut self,
+        records: MergeIterator,
+        output_level: u8,
+        oldest_live: SeqNum,
+    ) -> Result<Vec<SsTableHandle>, EngineError> {
+        let mut finished_tables: Vec<SsTableHandle> = Vec::new();
+        let mut current_table: Option<(u64, SsTableBuilder)> = None;
+        let mut last_user_key: Option<Vec<u8>> = None;
+        let deeper: Vec<FileMeta> = (output_level as usize + 1..NUM_LEVELS)
+            .flat_map(|level| self.sstables.level(level))
+            .map(|h| h.meta.clone())
+            .collect();
+
+        let mut gc = GarbageCollector::new(oldest_live, deeper);
+        for record in records {
             // a read error stops the whole compaction. carrying on would write a table
             // missing every record after the bad block
             let record = record?;
             if !gc.keep(&record) {
                 continue;
             }
-            let builder = match builder.as_mut() {
-                Some(b) => b,
-                None => builder.insert(SsTableBuilder::new(
-                    &self.table_path(number),
-                    BLOCK_SIZE_TARGET,
-                )?),
-            };
+            // first check if this current table is full, and if is this a new user key, if so,
+            // finish the table
+            let is_table_full = current_table
+                .as_ref()
+                .is_some_and(|(_, builder)| builder.estimated_size() >= self.table_size_target);
+            let is_new_key = last_user_key.as_ref() != Some(&record.key.user_key);
+
+            if is_table_full
+                && is_new_key
+                && let Some((file_number, builder)) = current_table.take()
+            {
+                finished_tables.push(self.finish_table(builder, file_number, output_level)?);
+            }
+
+            // check if there is no current active table, if not, start one
+            if current_table.is_none() {
+                let file_number = self.manifest.take_file_number()?;
+                let builder =
+                    SsTableBuilder::new(&self.table_path(file_number), BLOCK_SIZE_TARGET)?;
+                current_table = Some((file_number, builder));
+            }
+
+            // since there is always one now, add the record
+            let (_, builder) = current_table.as_mut().expect("already set above");
             builder.add(&record.key, &record.entry)?;
+            last_user_key = Some(record.key.user_key);
         }
-        match builder {
-            None => Ok(None),
-            Some(b) => self.finish_table(b, number).map(Some),
+        // check for leftovers and finish that as well
+        if let Some((file_number, builder)) = current_table.take() {
+            finished_tables.push(self.finish_table(builder, file_number, output_level)?);
         }
-    }
-
-    /// Same as [`Engine::merged_entries`] without the memtable, since compaction only
-    /// rewrites tables
-    fn merged_sstables(&self) -> MergeIterator {
-        MergeIterator::new(self.table_sources())
-    }
-
-    /// Deletes the file behind each of `old`, and lists the ones that couldn't be deleted
-    fn remove_files(&self, old: Levels) -> CompactionOutcome {
-        let paths = old.iter().map(|h| self.table_path(h.meta.file_number));
-        CompactionOutcome {
-            cleanup_failures: delete_all(paths),
-        }
+        Ok(finished_tables)
     }
 }
 
@@ -1040,6 +1103,15 @@ impl Engine {
     fn break_wal(&mut self) {
         self.wal.as_mut().unwrap().break_log();
     }
+}
+
+/// One merge source per table in `handles`, each holding its own clone of the table's reader
+fn table_sources<'a>(handles: impl Iterator<Item = &'a SsTableHandle>) -> Vec<Source> {
+    handles
+        // `as Source` cast because `map` won't turn a `Box<SsTableIter>` into
+        // the boxed trait object
+        .map(|h| Box::new(SsTableIter::new(Arc::clone(&h.reader))) as Source)
+        .collect()
 }
 
 /// Deletes every file in `paths`, and lists the ones that couldn't be deleted with the error
@@ -1090,7 +1162,7 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-/// Decides which versions survive [`Engine::compact_all`], following the rules in the
+/// Decides which versions survive [`Engine::compact`], following the rules in the
 /// module docs
 ///
 /// Records have to come in ascending [`InternalKey`] order, so each user key's versions
@@ -1102,13 +1174,17 @@ struct GarbageCollector {
     /// The user key whose newest version <= `oldest_live` was already seen. Its
     /// older versions get dropped
     settled_key: Option<Vec<u8>>,
+    /// Every table deeper than the output level. One of them could hold an
+    /// older version that a tombstone hides
+    deeper: Vec<FileMeta>,
 }
 
 impl GarbageCollector {
-    fn new(oldest_live: SeqNum) -> Self {
+    fn new(oldest_live: SeqNum, deeper: Vec<FileMeta>) -> Self {
         Self {
             oldest_live,
             settled_key: None,
+            deeper,
         }
     }
 
@@ -1126,10 +1202,15 @@ impl GarbageCollector {
         }
         self.settled_key = Some(record.key.user_key.clone());
 
-        // still track the key, but return false if
-        // the settled key is a tombstone, so we don't
-        // propagate that into the new table
-        !matches!(record.entry, Entry::Tombstone)
+        match &record.entry {
+            Entry::Value(_) => true,
+            // if we encounter a tombstone, we can only drop it if we're sure
+            // there are no matching keys in other tables in deeper levels
+            Entry::Tombstone => self
+                .deeper
+                .iter()
+                .any(|meta| meta.covers(&record.key.user_key)),
+        }
     }
 }
 
@@ -1301,7 +1382,7 @@ mod tests {
             rec(b"banana", 2, val(b"green")),
             rec(b"cherry", 5, val(b"pink")),
         ];
-        let mut gc = GarbageCollector::new(7);
+        let mut gc = GarbageCollector::new(7, vec![]);
         let kept: Vec<bool> = records.iter().map(|r| gc.keep(r)).collect();
         assert_eq!(kept, [true, true, false, true, false, false, true]);
     }

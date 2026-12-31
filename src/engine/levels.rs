@@ -102,11 +102,6 @@ impl Levels {
         self.levels[0].push(table);
     }
 
-    /// Whether there are no tables in any level
-    pub(crate) fn is_empty(&self) -> bool {
-        self.iter().next().is_none()
-    }
-
     /// Finds the newest version of `target.user_key` with a seq at or below `target.seq`.
     ///
     /// A tombstone is returned like any other version. `None` means no table has a version the
@@ -153,6 +148,11 @@ impl Levels {
     /// Every table, starting from level 0
     pub(crate) fn iter(&self) -> impl Iterator<Item = &SsTableHandle> {
         self.levels.iter().flatten()
+    }
+
+    /// The deepest level that has tables, or `None` if there are no tables at all
+    pub(crate) fn deepest_level(&self) -> Option<usize> {
+        self.levels.iter().rposition(|level| !level.is_empty())
     }
 }
 
@@ -263,10 +263,18 @@ mod tests {
     }
 
     #[test]
-    fn is_empty_only_when_no_level_has_a_table() {
-        assert!(levels(vec![]).is_empty());
-        assert!(!levels(vec![table(0, 4, &[(50, 1)])]).is_empty());
-        assert!(!levels(vec![table(6, 4, &[(50, 1)])]).is_empty());
+    fn deepest_level_skips_the_empty_ones() {
+        assert_eq!(levels(vec![]).deepest_level(), None);
+        assert_eq!(
+            levels(vec![table(0, 4, &[(50, 1)])]).deepest_level(),
+            Some(0)
+        );
+        let gap = levels(vec![table(0, 4, &[(50, 2)]), table(3, 2, &[(50, 1)])]);
+        assert_eq!(gap.deepest_level(), Some(3));
+        assert_eq!(
+            levels(vec![table(6, 4, &[(50, 1)])]).deepest_level(),
+            Some(6)
+        );
     }
 
     #[test]
