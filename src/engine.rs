@@ -22,9 +22,10 @@
 //! be cleared. The older WALs are deleted last, since the table now holds everything they had
 //!
 //! Anything that fails before the commit point leaves the tables and the memtable as they
-//! were. The table it was writing to becomes a leftover, which the next open deletes. A retry
-//! takes a fresh file number, so it never runs into that file. If the WAL was already switched,
-//! `log_number` would still point at the old one, so recovery replays both.
+//! were, and the new table is deleted. If the append itself fails, the table stays, since the edit
+//! might be on disk. The next open deletes it if it isn't. A retry takes a fresh file number, so it
+//! never runs into that file. If the WAL was already switched, `log_number` would still point at the
+//! old one, so recovery replays both.
 //!
 //! [`Engine::open`] works the same whether the folder is new, or left over from a clean exit
 //! or a crash. It opens every table the manifest lists, picks the seq counter up where the
@@ -67,6 +68,10 @@
 //!
 //! [`Engine::compact`] merges a few chosen tables into new ones in one level, and drops the
 //! versions no reader can reach anymore. [`Engine::compact_all`] does that with every table
+//!
+//! After a flush, [`Engine::compact_if_needed`] keeps compacting what the [`Picker`] chooses until
+//! every level is below its limit. If that fails, the flush still counts and the next one tries
+//! again. These compactions use the current seq as `oldest_live`, so they drop every older version
 //!
 //! `oldest_live` is the oldest snapshot still in use, so every reader is at or above it (a
 //! watermark). For each user key, from newest to oldest:
@@ -119,6 +124,7 @@ use crate::write_batch::{WriteBatch, WriteBatchDecodeError};
 use filenames::{FileKind, table_name, wal_name};
 use levels::{Levels, LevelsError, NUM_LEVELS};
 use manifest::{Manifest, ManifestError, ManifestOpen};
+use picker::{LEVEL_1_SIZE_TARGET, Picker};
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -173,6 +179,12 @@ pub(crate) struct Engine {
     /// Recently used data blocks from every table. Each open table holds a clone of this
     /// [`Arc`], so they all use the same cache
     block_cache: Arc<BlockCache>,
+    /// Chooses what to compact after a flush
+    picker: Picker,
+    /// Whether a flush compacts afterwards. Only tests turn it off.
+    auto_compact: bool,
+    /// See [`Engine::compaction_error`]
+    compaction_error: Option<EngineError>,
 }
 
 /// One table the engine reads from
@@ -339,7 +351,8 @@ pub(crate) struct CompactionOutcome {
 /// to retry on the next open
 #[derive(Debug, Default)]
 pub(crate) struct FlushOutcome {
-    /// Old WALs that couldn't be deleted, each with the error from deleting it
+    /// Old WALs, and old tables from the compactions after the flush, that couldn't be deleted.
+    /// Each has the error from deleting it.
     cleanup_failures: Vec<(PathBuf, io::Error)>,
 }
 
@@ -399,6 +412,9 @@ impl Engine {
             memtable_limit: MEMTABLE_SIZE_LIMIT,
             table_size_target: TABLE_SIZE_TARGET,
             block_cache,
+            picker: Picker::new(LEVEL_1_SIZE_TARGET),
+            auto_compact: true,
+            compaction_error: None,
         };
         let mut torn_wals = Vec::new();
         let mut prev = None;
@@ -614,6 +630,9 @@ impl Engine {
     /// batch isn't written, and the next write tries the flush again. Old WALs the flush
     /// couldn't delete aren't reported here, since the next flush tries them again too
     ///
+    /// The flush can also set off compactions, and the write waits for them. If one fails, the batch
+    /// is still written, and [`Engine::compaction_error`] has the error
+    ///
     /// Note: If we get an error from a WAL write, the batch may or may not have reached
     /// the disk. There is a case where all of its bytes can land even though the sync
     /// still fails, which would mean the batch will resurrect on the next open
@@ -761,6 +780,9 @@ impl Engine {
     /// - `Some(value)`: the newest version with `seq <= read_seq` is a value
     /// - `None`: that version is a tombstone, or there's no such version
     ///
+    /// Note: a flush can compact older versions away, so a `read_seq` from before the last flush
+    /// might not find its version anymore.
+    ///
     /// # Errors
     ///
     /// Returns [`EngineError::Read`] if a table can't be read. Only the tables the lookup
@@ -804,6 +826,8 @@ impl Engine {
     /// Tables are read one data block at a time, as the scan reaches them. If one can't be
     /// read, the iterator hands out a single [`EngineError::Read`] and then stops. A scan
     /// that quietly ended early would look like the rest of the keys don't exist
+    ///
+    /// Note: an old `read_seq` has the same limit as in [`Engine::get_at`]
     pub(crate) fn scan_at(
         &self,
         read_seq: SeqNum,
@@ -839,13 +863,20 @@ impl Engine {
     /// added as the newest one and the memtable replaced. An empty memtable writes no file,
     /// takes no number, and leaves the engine as it was
     ///
-    /// On any error the memtable is kept and the table isn't added. The file it was writing
-    /// stays in the folder until the next open deletes it. If the WAL was already switched,
-    /// later writes go to the new one, and the manifest still points at the old one, so
-    /// recovery replays both
+    /// On any error the memtable is kept and the table isn't added. If it fails before the edit is
+    /// saved, the table is deleted too. Every later write tries the flush again, so on a full disk
+    /// the leftovers would pile up.
+    ///
+    /// If saving the edit fails, the table stays, since the edit might be on disk anyway. The WAL was
+    /// already switched by then, so later writes go to the new one. The manifest still points at the
+    /// old one, so recovery replays both
     ///
     /// The older WALs are deleted last, with [`Engine::cleanup_old_wals`]. Any that fail are
     /// listed in the returned [`FlushOutcome`]
+    ///
+    /// Then [`Engine::compact_if_needed`] runs, unless `auto_compact` is off. If it fails, the flush
+    /// still returns `Ok`, since its table is already saved. The error is kept for
+    /// [`Engine::compaction_error`], and the next flush tries again
     ///
     /// # Errors
     ///
@@ -863,12 +894,15 @@ impl Engine {
         }
         let file_number = self.manifest.take_file_number()?;
         let path = self.table_path(file_number);
-        let mut builder = SsTableBuilder::new(&path, BLOCK_SIZE_TARGET)?;
-        for (key, entry) in self.memtable.iter() {
-            builder.add(key, entry)?;
-        }
-        let handle = self.finish_table(builder, file_number, 0)?;
-        let new_log_number = self.rotate_for_flush()?;
+        let builder = SsTableBuilder::new(&path, BLOCK_SIZE_TARGET)?;
+        let (handle, new_log_number) = match self.write_memtable(builder, file_number) {
+            Ok(written) => written,
+            Err(e) => {
+                // if a delete fails too, the next open tries again
+                delete_all([path]);
+                return Err(e);
+            }
+        };
         let edit = VersionEdit {
             new_files: vec![handle.meta.clone()],
             log_number: Some(new_log_number),
@@ -877,8 +911,39 @@ impl Engine {
         self.manifest.append(edit, self.seq)?;
         self.sstables.push_flushed(handle);
         self.memtable = MemTable::new();
-        let cleanup_failures = self.cleanup_old_wals(new_log_number);
+        let mut cleanup_failures = self.cleanup_old_wals(new_log_number);
+        if self.auto_compact {
+            match self.compact_if_needed() {
+                Ok(outcome) => {
+                    cleanup_failures.extend(outcome.cleanup_failures);
+                    self.compaction_error = None;
+                }
+                Err(e) => self.compaction_error = Some(e),
+            }
+        }
         Ok(FlushOutcome { cleanup_failures })
+    }
+
+    /// Writes the memtable into `builder` as a level 0 table, then switches to a fresh WAL
+    ///
+    /// Returns the open table and the new WAL's number. If this fails, the caller has to delete the
+    /// table's file.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Engine::finish_table`] and [`Engine::rotate_for_flush`], plus
+    /// [`EngineError::Build`] if a record can't be written
+    fn write_memtable(
+        &mut self,
+        mut builder: SsTableBuilder,
+        file_number: u64,
+    ) -> Result<(SsTableHandle, u64), EngineError> {
+        for (key, entry) in self.memtable.iter() {
+            builder.add(key, entry)?;
+        }
+        let handle = self.finish_table(builder, file_number, 0)?;
+        let new_log_number = self.rotate_for_flush()?;
+        Ok((handle, new_log_number))
     }
 
     /// Moves new writes to a fresh WAL and returns its number, which becomes the flush's
@@ -966,8 +1031,11 @@ impl Engine {
     /// Every file number has to be a live table, and `output_level` can't be 0. That's only
     /// checked in debug builds
     ///
-    /// On any error the engine still uses the old tables. New ones can be left in the folder
-    /// until the next open deletes them
+    /// On any error the engine still uses the old tables. If it fails before the edit is saved, the
+    /// new tables it created are deleted, so a retry on a full disk doesn't fill it up even more.
+    ///
+    /// If saving the edit fails, the new tables stay. The edit might be on disk anyway, and then
+    /// the next open needs them. If it isn't, that open deletes them.
     ///
     /// # Errors
     ///
@@ -1002,7 +1070,17 @@ impl Engine {
             "every input has to be a live table"
         );
         let records = MergeIterator::new(table_sources(chosen.iter()));
-        let new_tables = self.write_compacted(records, output_level, oldest_live)?;
+        let mut created: Vec<PathBuf> = Vec::new();
+        // everything that can fail before the append goes in here, so there's one place to clean up
+        let (new_files, levels) =
+            match self.build_levels(records, kept, &mut created, output_level, oldest_live) {
+                Ok(built) => built,
+                Err(e) => {
+                    // if a delete fails too, the next open tries again
+                    delete_all(created);
+                    return Err(e);
+                }
+            };
         let edit = VersionEdit {
             deleted_files: chosen
                 .iter()
@@ -1011,17 +1089,85 @@ impl Engine {
                     file_number: h.meta.file_number,
                 })
                 .collect(),
-            new_files: new_tables.iter().map(|h| h.meta.clone()).collect(),
+            new_files,
             ..Default::default()
         };
-        // this can fail, so it has to come before the append
-        let levels = Levels::from_tables(kept.into_iter().chain(new_tables).collect())?;
         self.manifest.append(edit, self.seq)?;
         self.sstables = levels;
         let paths = chosen.iter().map(|h| self.table_path(h.meta.file_number));
         Ok(CompactionOutcome {
             cleanup_failures: delete_all(paths),
         })
+    }
+
+    /// Compacts what the [`Picker`] chooses until no level needs it anymore.
+    ///
+    /// Each compaction saves its own edit, so the ones that finished stay if a later one fails.
+    /// Nothing is read at an older seq yet, so it only keeps what a reader sees now.
+    ///
+    /// If only one table is chosen, there's nothing to merge it with. It moves to the output level
+    /// by just saving an edit, and keeps its file and its file number.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Engine::compact`], from the first compaction that fails. The ones after it aren't
+    /// tried, and old files that couldn't be deleted aren't reported.
+    fn compact_if_needed(&mut self) -> Result<CompactionOutcome, EngineError> {
+        let mut cleanup_failures: Vec<(PathBuf, io::Error)> = Vec::new();
+        loop {
+            let tables: Vec<&FileMeta> = self.sstables.iter().map(|h| &h.meta).collect();
+            let Some(compaction) = self.picker.pick(&tables) else {
+                break;
+            };
+            if compaction.file_numbers.len() == 1 {
+                self.move_table(compaction.file_numbers[0], compaction.output_level)?;
+                continue;
+            }
+            cleanup_failures.extend(
+                self.compact(&compaction.file_numbers, compaction.output_level, self.seq)?
+                    .cleanup_failures,
+            );
+        }
+        Ok(CompactionOutcome { cleanup_failures })
+    }
+
+    /// Moves a table to `output_level` without rewriting it.
+    ///
+    /// No table in that level can overlap it.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::Stopped`] if an earlier WAL write failed
+    /// - [`EngineError::Levels`] if it overlaps another table in `output_level`
+    /// - [`EngineError::Manifest`] if the edit can't be saved. The table is still in its old level
+    fn move_table(&mut self, file_number: u64, output_level: u8) -> Result<(), EngineError> {
+        self.check_running()?;
+        let mut all_handles: Vec<SsTableHandle> = self.sstables.iter().cloned().collect();
+        let handle = all_handles
+            .iter_mut()
+            .find(|h| h.meta.file_number == file_number)
+            .expect("the picker only chooses live tables");
+        let old_level = handle.meta.level;
+        handle.meta.level = output_level;
+        let edit = VersionEdit {
+            deleted_files: vec![DeletedFile {
+                level: old_level,
+                file_number,
+            }],
+            new_files: vec![handle.meta.clone()],
+            ..Default::default()
+        };
+        let levels = Levels::from_tables(all_handles)?;
+        self.manifest.append(edit, self.seq)?;
+        self.sstables = levels;
+        Ok(())
+    }
+
+    /// Why the compaction after the last flush failed, or `None` if it worked
+    ///
+    /// Nothing is lost when that happens. Reads get slower until a later flush manages to compact.
+    pub(crate) fn compaction_error(&self) -> Option<&EngineError> {
+        self.compaction_error.as_ref()
     }
 
     /// Compacts every table into the deepest level that's active, level 1 if none are.
@@ -1041,11 +1187,36 @@ impl Engine {
         self.compact(&file_numbers, output_level as u8, oldest_live)
     }
 
+    /// Writes the new tables with [`Engine::write_compacted`], and arranges them with the `kept` ones
+    ///
+    /// Returns the metadata of the new tables, and the levels to use once the edit is saved.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Engine::write_compacted`], plus [`EngineError::Levels`] if the tables don't fit
+    /// together. Either way, `created` has the path of every new file
+    fn build_levels(
+        &mut self,
+        records: MergeIterator,
+        kept: Vec<SsTableHandle>,
+        created: &mut Vec<PathBuf>,
+        output_level: u8,
+        oldest_live: SeqNum,
+    ) -> Result<(Vec<FileMeta>, Levels), EngineError> {
+        let new_tables = self.write_compacted(records, created, output_level, oldest_live)?;
+        let new_files = new_tables.iter().map(|h| h.meta.clone()).collect();
+        let levels = Levels::from_tables(kept.into_iter().chain(new_tables).collect())?;
+        Ok((new_files, levels))
+    }
+
     /// Writes every record of `records` that the [`GarbageCollector`] keeps into new tables in
     /// `output_level`, and opens each one with [`Engine::finish_table`]
     ///
     /// Nothing is saved in the manifest yet. A table is only started once there's a record to
     /// put in it, because an sstable can't be empty
+    ///
+    /// The path of every file it creates is added to `created`, so the caller can delete them even
+    /// if this fails
     ///
     /// # Errors
     ///
@@ -1054,6 +1225,7 @@ impl Engine {
     fn write_compacted(
         &mut self,
         records: MergeIterator,
+        created: &mut Vec<PathBuf>,
         output_level: u8,
         oldest_live: SeqNum,
     ) -> Result<Vec<SsTableHandle>, EngineError> {
@@ -1090,8 +1262,9 @@ impl Engine {
             // check if there is no current active table, if not, start one
             if current_table.is_none() {
                 let file_number = self.manifest.take_file_number()?;
-                let builder =
-                    SsTableBuilder::new(&self.table_path(file_number), BLOCK_SIZE_TARGET)?;
+                let table_path = self.table_path(file_number);
+                let builder = SsTableBuilder::new(&table_path, BLOCK_SIZE_TARGET)?;
+                created.push(table_path);
                 current_table = Some((file_number, builder));
             }
 
@@ -1868,6 +2041,8 @@ mod tests {
     fn writes_survive_many_automatic_flushes_and_a_reopen() {
         let (dir, mut eng) = open_engine();
         eng.memtable_limit = 1000;
+        // so the tables stay in level 0
+        eng.auto_compact = false;
         let mut model = std::collections::BTreeMap::new();
         for i in 0..100 {
             // every key gets written twice, and some are deleted the second time
@@ -2080,6 +2255,49 @@ mod tests {
         eng.compact_all(1).unwrap();
         assert_eq!(table_numbers(&eng), [6]);
         assert!(!table(&dir, 3).exists());
+    }
+
+    #[test]
+    fn a_flush_that_cant_switch_the_wal_deletes_its_table() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        // the flush writes table 3 and then takes number 4 for the new wal
+        fs::write(wal_path(&dir, 4), b"taken").unwrap();
+
+        let err = eng.flush().unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Wal(WalError::Io(e))
+                if e.kind() == ErrorKind::AlreadyExists),
+            "got {err:?}"
+        );
+        assert!(!table(&dir, 3).exists());
+        assert!(table_numbers(&eng).is_empty());
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+
+        eng.flush().unwrap();
+        assert_eq!(table_numbers(&eng), [5]);
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+    }
+
+    #[test]
+    fn writes_that_keep_retrying_a_flush_leave_no_tables() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"apple".to_vec(), b"red".to_vec()).unwrap();
+        eng.memtable_limit = 1;
+        for number in [4, 6, 8] {
+            fs::write(wal_path(&dir, number), b"taken").unwrap();
+            eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap_err();
+            fs::remove_file(wal_path(&dir, number)).unwrap();
+        }
+        // only the files from before the first flush
+        assert_eq!(names_in(&dir), ["000002.wal", "CURRENT", "MANIFEST-000001"]);
+
+        eng.put(b"banana".to_vec(), b"yellow".to_vec()).unwrap();
+        assert_eq!(table_numbers(&eng), [9]);
+        drop(eng);
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.get(b"apple").unwrap(), Some(b"red".to_vec()));
+        assert_eq!(eng.get(b"banana").unwrap(), Some(b"yellow".to_vec()));
     }
 
     #[test]
