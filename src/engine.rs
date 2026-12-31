@@ -136,6 +136,7 @@ mod levels;
 mod manifest;
 #[cfg(test)]
 mod model_tests;
+mod picker;
 mod version_edit;
 mod wal;
 

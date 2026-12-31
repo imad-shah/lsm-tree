@@ -120,6 +120,11 @@ impl FileMeta {
             && user_key <= self.largest.user_key.as_slice()
     }
 
+    /// Whether the table has any part of its key range inside `lo..=hi`
+    pub(crate) fn overlaps(&self, lo: &[u8], hi: &[u8]) -> bool {
+        self.largest.user_key.as_slice() >= lo && self.smallest.user_key.as_slice() <= hi
+    }
+
     /// Appends the fields to `buf` in the order they're declared, without a tag
     ///
     /// The numbers are `u64`s and the level is one byte. Each key is written by
