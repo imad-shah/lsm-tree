@@ -30,6 +30,7 @@ Every write gets a sequence number and is kept as a new version, so reads can se
     │   ├── levels.rs
     │   ├── manifest.rs
     │   ├── model_tests.rs
+    │   ├── picker.rs
     │   ├── version_edit.rs
     │   └── wal.rs
     │
