@@ -28,6 +28,9 @@ type Contents = BTreeMap<Vec<u8>, Vec<u8>>;
 /// Small enough that the workload's big value makes the next write flush by itself
 const SMALL_MEMTABLE: usize = 16 * 1024;
 
+/// Holds about two tables with a single key
+const TINY_LEVEL_1: u64 = 500;
+
 const EVERY_LOSS: [Lost; 4] = [
     Lost::Nothing,
     Lost::Unsynced,
@@ -89,6 +92,25 @@ fn workload() -> Vec<Step> {
     ]
 }
 
+/// Makes the engine compact by itself, with several rounds of the same keys so that tables merge
+/// into level 1, move on to level 2, and then merge there too
+fn compacting_workload() -> Vec<Step> {
+    let mut steps = Vec::new();
+    for round in ["red", "green", "pink"] {
+        steps.extend([
+            puts(&[("apple", round), ("fig", round)]),
+            Step::Flush,
+            puts(&[("banana", round), ("grape", round)]),
+            Step::Flush,
+            deletes(&["fig"]),
+            Step::Flush,
+            puts(&[("cherry", round), ("melon", round)]),
+            Step::Flush,
+        ]);
+    }
+    steps
+}
+
 /// What happened when the workload ran
 struct Run {
     /// Every disk change, in order
@@ -97,16 +119,18 @@ struct Run {
     finished: Vec<usize>,
     /// `contents[i]` is what the engine holds after `i` steps
     contents: Vec<Contents>,
+    /// How many tables each level has at the end
+    tables: [usize; NUM_LEVELS],
 }
 
 impl Run {
-    /// Runs the workload in `dir` without any crash
-    fn record(dir: &Path) -> Self {
+    /// Runs `steps` in `dir` without any crash, on the engine that `open` gives
+    fn record(dir: &Path, steps: Vec<Step>, open: fn(&Path) -> Engine) -> Self {
         let (mut finished, mut contents) = (Vec::new(), vec![Contents::new()]);
-        let ((), ops) = recording(|| {
-            let mut engine = open_small(dir);
+        let (tables, ops) = recording(|| {
+            let mut engine = open(dir);
             finished.push(op_count());
-            for step in workload() {
+            for step in steps {
                 let mut expected = contents.last().unwrap().clone();
                 match step {
                     Step::Write(changes) => {
@@ -134,18 +158,20 @@ impl Run {
                     }
                     Step::Reopen => {
                         drop(engine);
-                        engine = open_small(dir);
+                        engine = open(dir);
                     }
                 }
                 assert_eq!(contents_of(&engine), expected);
                 finished.push(op_count());
                 contents.push(expected);
             }
+            std::array::from_fn(|level| engine.sstables.level(level).len())
         });
         Self {
             ops,
             finished,
             contents,
+            tables,
         }
     }
 
@@ -173,6 +199,15 @@ fn open_small(dir: &Path) -> Engine {
     engine
 }
 
+/// Opens the engine in `dir` with limits so small that every key gets its own table, and level 1
+/// is full after a few of them
+fn open_tiny(dir: &Path) -> Engine {
+    let mut engine = open_small(dir);
+    engine.table_size_target = 1;
+    engine.picker = Picker::new(TINY_LEVEL_1);
+    engine
+}
+
 /// Everything a scan returns
 fn contents_of(engine: &Engine) -> Contents {
     engine.scan().collect::<Result<_, _>>().unwrap()
@@ -195,6 +230,17 @@ fn fill(dir: &Path, files: &BTreeMap<PathBuf, Vec<u8>>) {
     for (path, bytes) in files {
         fs::write(path, bytes).unwrap();
     }
+}
+
+/// Runs [`compacting_workload`], and checks that it got tables into levels 1 and 2
+fn record_compacting(dir: &Path) -> Run {
+    let run = Run::record(dir, compacting_workload(), open_tiny);
+    assert!(
+        run.tables[1] > 0 && run.tables[2] > 1,
+        "tables per level: {:?}",
+        run.tables
+    );
+    run
 }
 
 /// Opens the engine after a crash and returns it with its contents, which have to be in `allowed`
@@ -236,13 +282,23 @@ fn check_crash(dir: &Path, files: &BTreeMap<PathBuf, Vec<u8>>, allowed: &[Conten
 #[test]
 fn a_crash_after_any_change_loses_nothing() {
     let dir = tempdir().unwrap();
-    let run = Run::record(dir.path());
+    check_every_crash(dir.path(), &Run::record(dir.path(), workload(), open_small));
+}
+
+#[test]
+fn a_crash_during_automatic_compactions_loses_nothing() {
+    let dir = tempdir().unwrap();
+    check_every_crash(dir.path(), &record_compacting(dir.path()));
+}
+
+/// Crashes after every change in `run`, with everything in [`Lost`]
+fn check_every_crash(dir: &Path, run: &Run) {
     for n in 0..=run.ops.len() {
         let disk = replay(&run.ops[..n]);
         for lost in EVERY_LOSS {
             let files = disk.after_crash(lost);
             let crash = format!("{}, losing {lost:?}", run.describe(n));
-            check_crash(dir.path(), &files, run.allowed(n), &crash);
+            check_crash(dir, &files, run.allowed(n), &crash);
         }
     }
 }
@@ -250,7 +306,17 @@ fn a_crash_after_any_change_loses_nothing() {
 #[test]
 fn a_crash_halfway_through_any_write_loses_nothing() {
     let dir = tempdir().unwrap();
-    let run = Run::record(dir.path());
+    check_every_half_write(dir.path(), &Run::record(dir.path(), workload(), open_small));
+}
+
+#[test]
+fn a_crash_halfway_through_a_write_of_a_compaction_loses_nothing() {
+    let dir = tempdir().unwrap();
+    check_every_half_write(dir.path(), &record_compacting(dir.path()));
+}
+
+/// Crashes halfway through every write in `run`
+fn check_every_half_write(dir: &Path, run: &Run) {
     for n in 1..=run.ops.len() {
         let mut ops = run.ops[..n].to_vec();
         let Some(DiskOp::Write { bytes, .. }) = ops.last_mut() else {
@@ -259,7 +325,7 @@ fn a_crash_halfway_through_any_write_loses_nothing() {
         bytes.truncate(bytes.len() / 2);
         let files = replay(&ops).after_crash(Lost::Nothing);
         let crash = format!("half of {}", run.describe(n));
-        check_crash(dir.path(), &files, run.allowed(n), &crash);
+        check_crash(dir, &files, run.allowed(n), &crash);
     }
 }
 
@@ -268,7 +334,18 @@ fn a_crash_halfway_through_any_write_loses_nothing() {
 #[ignore = "takes like 5 seconds, only run it after changing recovery"]
 fn a_second_crash_during_recovery_loses_nothing() {
     let dir = tempdir().unwrap();
-    let run = Run::record(dir.path());
+    check_every_double_crash(dir.path(), &Run::record(dir.path(), workload(), open_small));
+}
+
+#[test]
+#[ignore = "slow, only run it after changing recovery or compaction"]
+fn a_second_crash_after_automatic_compactions_loses_nothing() {
+    let dir = tempdir().unwrap();
+    check_every_double_crash(dir.path(), &record_compacting(dir.path()));
+}
+
+/// Crashes after every change in `run`, then again after every change the recovery makes
+fn check_every_double_crash(dir: &Path, run: &Run) {
     let mut checked = HashSet::new();
     for n in 0..=run.ops.len() {
         let disk = replay(&run.ops[..n]);
@@ -277,13 +354,13 @@ fn a_second_crash_during_recovery_loses_nothing() {
             let mut ops = match first {
                 Lost::Nothing => run.ops[..n].to_vec(),
                 Lost::Unsynced | Lost::UnsyncedBytes | Lost::UnsyncedExceptDeletes => {
-                    synced_files(dir.path(), &files)
+                    synced_files(dir, &files)
                 }
             };
-            fill(dir.path(), &files);
+            fill(dir, &files);
             let crash = format!("{}, losing {first:?}", run.describe(n));
             let start = ops.len();
-            let (seen, recovery) = recording(|| recover(dir.path(), run.allowed(n), &crash).1);
+            let (seen, recovery) = recording(|| recover(dir, run.allowed(n), &crash).1);
             ops.extend(recovery);
 
             for m in start..=ops.len() {
@@ -300,12 +377,12 @@ fn a_second_crash_during_recovery_loses_nothing() {
                     if !checked.insert(hasher.finish()) {
                         continue;
                     }
-                    fill(dir.path(), &files);
+                    fill(dir, &files);
                     let crash = format!(
                         "{crash}, then {} changes into recovery, losing {second:?}",
                         m - start
                     );
-                    recover(dir.path(), allowed, &crash);
+                    recover(dir, allowed, &crash);
                 }
             }
         }

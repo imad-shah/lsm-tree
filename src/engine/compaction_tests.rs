@@ -1,4 +1,5 @@
-//! Compacts chosen tables into a level, and checks which versions end up in which table.
+//! Compacts chosen tables into a level, and checks which versions end up in which table. The
+//! second half checks the compactions that run by themselves after a flush.
 //!
 //! A table is written as the versions in it. `50@9` is a value for key 50 at seq 9, and `50@9x`
 //! is a tombstone. Keys always have two digits, so they sort like numbers:
@@ -413,4 +414,309 @@ fn compact_all_never_leaves_tables_in_level_0() {
     assert!(tables_in(&eng, 0).is_empty());
     assert_eq!(tables_in(&eng, 1), ["10@1", "50@3"]);
     check_saved(&dir, eng);
+}
+
+/// Writes one version of each key and flushes them into one table. `50` is a value and `50x` is a
+/// tombstone, at the next seqs in order
+fn flush_table(eng: &mut Engine, keys: &str) -> FlushOutcome {
+    put_all(eng, keys);
+    eng.flush().unwrap()
+}
+
+/// Same as [`flush_table`] without the flush
+fn put_all(eng: &mut Engine, keys: &str) {
+    for key in keys.split_whitespace() {
+        match key.strip_suffix('x') {
+            Some(key) => eng.remove(key.as_bytes()).unwrap(),
+            None => {
+                let value = format!("{key}@{}", eng.seq + 1);
+                eng.put(key.into(), value.into_bytes()).unwrap();
+            }
+        }
+    }
+}
+
+/// Damages the first block of a table, and returns the bytes from before
+fn damage(eng: &Engine, file_number: u64) -> Vec<u8> {
+    let path = eng.table_path(file_number);
+    let good = fs::read(&path).unwrap();
+    let mut bytes = good.clone();
+    bytes[0] ^= 0xff;
+    fs::write(&path, bytes).unwrap();
+    good
+}
+
+#[test]
+fn the_fourth_flush_compacts_level_0() {
+    let (dir, mut eng, _) = engine_with(&[(1, "20@1 90@2")]);
+    for keys in ["10 50", "50 60", "20 50x"] {
+        flush_table(&mut eng, keys);
+    }
+    assert_eq!(tables_in(&eng, 0), ["10@3 50@4", "50@5 60@6", "20@7 50@8x"]);
+    assert_eq!(tables_in(&eng, 1), ["20@1 90@2"]);
+
+    let outcome = flush_table(&mut eng, "60 70");
+
+    assert!(outcome.cleanup_failures.is_empty());
+    assert!(eng.compaction_error().is_none());
+    assert!(tables_in(&eng, 0).is_empty());
+    assert_eq!(tables_in(&eng, 1), ["10@3 20@7 60@9 70@10 90@2"]);
+    check_saved(&dir, eng);
+}
+
+#[test]
+fn a_full_memtable_compacts_too() {
+    let (dir, mut eng, _) = engine_with(&[(0, "10@1 50@2"), (0, "20@3 50@4"), (0, "50@5")]);
+    put_all(&mut eng, "50");
+    eng.memtable_limit = 1;
+    put_all(&mut eng, "50");
+    assert!(tables_in(&eng, 0).is_empty());
+    assert_eq!(tables_in(&eng, 1), ["10@1 20@3 50@6"]);
+    assert_eq!(get(&eng, "50"), Some("50@7".to_owned()));
+    check_saved(&dir, eng);
+}
+
+#[test]
+fn a_flush_doesnt_compact_if_its_turned_off() {
+    let (_dir, mut eng, _) = engine_with(&[(0, "10@1"), (0, "10@2"), (0, "10@3")]);
+    eng.auto_compact = false;
+    flush_table(&mut eng, "10");
+    assert_eq!(tables_in(&eng, 0), ["10@1", "10@2", "10@3", "10@4"]);
+}
+
+#[test]
+fn nothing_happens_if_no_level_needs_it() {
+    let (dir, mut eng, t) = engine_with(&[(0, "10@4"), (0, "10@5"), (1, "10@2"), (2, "10@1")]);
+    let manifest = dir
+        .path()
+        .join(filenames::manifest_name(eng.manifest.manifest_number()));
+    let before = fs::read(&manifest).unwrap();
+    eng.compact_if_needed().unwrap();
+    assert_eq!(live_numbers(&eng), t);
+    assert_eq!(fs::read(&manifest).unwrap(), before);
+}
+
+#[test]
+fn a_table_that_overlaps_nothing_moves_without_being_rewritten() {
+    let (dir, mut eng, t) = engine_with(&[
+        (1, "05@1 09@2"),
+        (1, "60@3"),
+        // a merge would drop both 20@4 and the tombstone
+        (0, "10@6 20@5x 20@4"),
+        (0, "30@7"),
+        (0, "40@8"),
+    ]);
+    let before = fs::read(eng.table_path(t[2])).unwrap();
+
+    flush_table(&mut eng, "50");
+
+    assert_eq!(numbers_in(&eng, 1), [t[0], t[2], t[1]]);
+    assert_eq!(tables_in(&eng, 1)[1], "10@6 20@5x 20@4");
+    assert!(eng.sstables.level(1).iter().all(|h| h.meta.level == 1));
+    assert_eq!(fs::read(eng.table_path(t[2])).unwrap(), before);
+    assert_eq!(tables_in(&eng, 0), ["30@7", "40@8", "50@9"]);
+    check_saved(&dir, eng);
+}
+
+#[test]
+fn a_table_can_move_out_of_a_deeper_level_too() {
+    let (dir, mut eng, t) = engine_with(&[(1, "10@3 20@4"), (1, "50@5 60@6"), (2, "30@1 40@2")]);
+    let level_1: u64 = eng.sstables.level(1).iter().map(|h| h.meta.file_size).sum();
+    eng.picker = Picker::new(level_1);
+    eng.compact_if_needed().unwrap();
+    assert_eq!(numbers_in(&eng, 1), [t[1]]);
+    assert_eq!(numbers_in(&eng, 2), [t[0], t[2]]);
+    check_saved(&dir, eng);
+}
+
+#[test]
+fn it_compacts_until_every_level_is_below_its_limit() {
+    let (dir, mut eng, _) = engine_with(&[
+        (2, "20@1 40@2"),
+        (1, "20@3 30@4"),
+        (0, "10@5 90@6"),
+        (0, "10@7 90@8"),
+        (0, "10@9 90@10"),
+    ]);
+    // the limits are 1, 10, 100 and 1000 bytes, so the first level with room is 4
+    eng.picker = Picker::new(1);
+    flush_table(&mut eng, "50");
+    for level in 0..4 {
+        assert!(tables_in(&eng, level).is_empty(), "level {level}");
+    }
+    assert_eq!(tables_in(&eng, 4), ["10@9 20@3 30@4 40@2 50@11 90@10"]);
+    check_saved(&dir, eng);
+}
+
+#[test]
+fn a_failed_compaction_doesnt_fail_the_write_and_the_next_flush_retries() {
+    let (dir, mut eng, t) = engine_with(&[(0, "10@1 50@2"), (0, "20@3 50@4"), (0, "50@5")]);
+    let good = damage(&eng, t[0]);
+    put_all(&mut eng, "50");
+    eng.memtable_limit = 1;
+    // this flushes, and then the compaction fails
+    put_all(&mut eng, "60");
+    assert!(
+        matches!(eng.compaction_error(), Some(EngineError::Read(_))),
+        "got {:?}",
+        eng.compaction_error()
+    );
+    assert_eq!(numbers_in(&eng, 0).len(), 4);
+    assert_eq!(numbers_in(&eng, 0)[..3], t);
+    assert_eq!(tables_on_disk(&dir), live_numbers(&eng));
+    assert_eq!(get(&eng, "50"), Some("50@6".to_owned()));
+    assert_eq!(get(&eng, "60"), Some("60@7".to_owned()));
+
+    // compacting would work now, but a write that doesn't flush leaves it alone
+    fs::write(eng.table_path(t[0]), good).unwrap();
+    eng.memtable_limit = MEMTABLE_SIZE_LIMIT;
+    put_all(&mut eng, "70");
+    assert_eq!(numbers_in(&eng, 0).len(), 4);
+    assert!(eng.compaction_error().is_some());
+
+    eng.flush().unwrap();
+    assert!(eng.compaction_error().is_none());
+    // the new table starts past the others, so it stays
+    assert_eq!(tables_in(&eng, 0), ["60@7 70@8"]);
+    assert_eq!(tables_in(&eng, 1), ["10@1 20@3 50@6"]);
+    check_saved(&dir, eng);
+}
+
+#[test]
+fn a_failure_keeps_the_compactions_before_it() {
+    let (dir, mut eng, t) = engine_with(&[
+        (2, "15@1"),
+        (1, "10@2 20@3"),
+        (0, "60@4 70@5"),
+        (0, "60@6 70@7"),
+        (0, "60@8 70@9"),
+    ]);
+    damage(&eng, t[1]);
+    // level 1 is just below its limit. once level 0 merges into it, it's the damaged table's turn
+    eng.picker = Picker::new(eng.sstables.level(1)[0].meta.file_size + 1);
+    flush_table(&mut eng, "60");
+    assert!(
+        matches!(eng.compaction_error(), Some(EngineError::Read(_))),
+        "got {:?}",
+        eng.compaction_error()
+    );
+    assert!(numbers_in(&eng, 0).is_empty());
+    assert_eq!(numbers_in(&eng, 1).len(), 2);
+    assert_eq!(numbers_in(&eng, 1)[0], t[1]);
+    assert_eq!(numbers_in(&eng, 2), [t[0]]);
+    assert_eq!(get(&eng, "60"), Some("60@10".to_owned()));
+    assert_eq!(get(&eng, "70"), Some("70@9".to_owned()));
+    assert_eq!(tables_on_disk(&dir), live_numbers(&eng));
+
+    let live = live_numbers(&eng);
+    drop(eng);
+    let (eng, _) = Engine::open(dir.path()).unwrap();
+    assert_eq!(live_numbers(&eng), live);
+}
+
+#[test]
+fn a_flush_reports_old_tables_it_couldnt_delete() {
+    let (_dir, mut eng, t) = engine_with(&[(0, "10@1"), (0, "10@2"), (0, "10@3")]);
+    // the open file is still readable, so only the delete fails
+    let path = eng.table_path(t[1]);
+    fs::remove_file(&path).unwrap();
+    let outcome = flush_table(&mut eng, "10");
+    assert!(eng.compaction_error().is_none());
+    let failed: Vec<_> = outcome.cleanup_failures.iter().map(|(p, _)| p).collect();
+    assert_eq!(failed, [&path]);
+}
+
+#[test]
+fn a_compaction_that_cant_write_deletes_the_tables_it_made() {
+    let (dir, mut eng, t) = engine_with(&[(0, "10@1 20@2 30@3 40@4")]);
+    eng.table_size_target = 1;
+    // it writes two tables, and then the third number is already used by another file
+    let taken = eng.manifest.take_file_number().unwrap() + 3;
+    fs::write(eng.table_path(taken), b"taken").unwrap();
+    let result = eng.compact(&t, 1, 4);
+    assert!(
+        matches!(result, Err(EngineError::Build(_))),
+        "got {result:?}"
+    );
+    assert_eq!(live_numbers(&eng), t);
+    // the other file isn't this compaction's to delete
+    assert_eq!(tables_on_disk(&dir), [t[0], taken]);
+    assert_eq!(fs::read(eng.table_path(taken)).unwrap(), b"taken");
+}
+
+#[test]
+fn a_compaction_that_cant_read_deletes_the_table_it_was_writing() {
+    let (dir, mut eng, _) = engine_with(&[]);
+    for key in ["10", "20", "30"] {
+        // each value fills a block
+        eng.put(key.into(), vec![b'.'; 5000]).unwrap();
+    }
+    eng.flush().unwrap();
+    let t = live_numbers(&eng);
+    let path = eng.table_path(t[0]);
+    let mut bytes = fs::read(&path).unwrap();
+    // inside the second block, so the first record was already written
+    bytes[6000] ^= 0xff;
+    fs::write(&path, bytes).unwrap();
+
+    let result = eng.compact(&t, 1, 3);
+    assert!(
+        matches!(result, Err(EngineError::Read(_))),
+        "got {result:?}"
+    );
+    assert_eq!(tables_on_disk(&dir), t);
+}
+
+#[test]
+fn a_choice_that_would_overlap_leaves_no_files() {
+    let (dir, mut eng, t) = engine_with(&[(0, "10@30 50@34"), (1, "50@8 70@9")]);
+    let result = eng.compact(&t[..1], 1, 34);
+    assert!(
+        matches!(result, Err(EngineError::Levels(_))),
+        "got {result:?}"
+    );
+    assert_eq!(tables_on_disk(&dir), t);
+}
+
+#[test]
+fn new_tables_stay_if_the_edit_might_be_on_disk() {
+    let (dir, mut eng, t) = engine_with(&[(0, "10@30 50@34"), (1, "40@8 70@9")]);
+    eng.manifest.break_log();
+    assert!(matches!(
+        eng.compact(&t, 1, 34),
+        Err(EngineError::Manifest(_))
+    ));
+    assert_eq!(live_numbers(&eng), t);
+    let on_disk = tables_on_disk(&dir);
+    assert_eq!(on_disk.len(), 3);
+    assert_eq!(on_disk[..2], t);
+}
+
+#[test]
+fn a_move_that_cant_be_saved_changes_nothing_and_a_retry_works() {
+    let (dir, mut eng, t) = engine_with(&[(0, "10@1"), (0, "20@2"), (0, "30@3"), (0, "40@4")]);
+    eng.manifest.break_log();
+    let result = eng.compact_if_needed();
+    assert!(
+        matches!(result, Err(EngineError::Manifest(_))),
+        "got {result:?}"
+    );
+    assert_eq!(numbers_in(&eng, 0), t);
+    assert_eq!(tables_on_disk(&dir), t);
+
+    eng.compact_if_needed().unwrap();
+    assert_eq!(numbers_in(&eng, 0), t[1..]);
+    assert_eq!(numbers_in(&eng, 1), t[..1]);
+    check_saved(&dir, eng);
+}
+
+#[test]
+fn a_stopped_engine_moves_nothing() {
+    let (_dir, mut eng, t) = engine_with(&[(0, "10@1"), (0, "20@2"), (0, "30@3"), (0, "40@4")]);
+    eng.stopped = Some(io::ErrorKind::StorageFull);
+    assert!(matches!(
+        eng.compact_if_needed(),
+        Err(EngineError::Stopped { .. })
+    ));
+    assert_eq!(numbers_in(&eng, 0), t);
 }

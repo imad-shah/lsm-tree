@@ -3,6 +3,10 @@
 //! The tables are checked after every step too, since a broken level can go unnoticed until some
 //! later read needs it.
 //!
+//! Odd seeds let the engine compact by itself after a flush. The others only compact when a step
+//! says so, and they also read at an older seq. Compactions after a flush don't keep old versions,
+//! so one run can't do both.
+//!
 //! Every run comes from a fixed seed. A failure says which seed and step it was, so running the
 //! test again fails in the same place.
 
@@ -29,6 +33,8 @@ const WINDOW: usize = 12;
 const SMALL_MEMTABLE: usize = 4 * 1024;
 /// Small enough that a compaction often writes several tables
 const SMALL_TABLE: u64 = 512;
+/// Small enough that tables get past level 1 by themselves
+const SMALL_LEVEL_1: u64 = 2 * 1024;
 
 /// SplitMix64, a tiny random number generator that gives the same numbers for the same seed
 struct Rng(u64);
@@ -56,6 +62,8 @@ struct Model {
     /// compaction only keeps one version of each key
     snapshot: Option<(SeqNum, Contents)>,
     rng: Rng,
+    /// Whether the engine compacts by itself
+    auto_compact: bool,
     /// The first key of the current [`WINDOW`]
     window: usize,
     /// How many values were written so far. It goes into each value, so no two are the same
@@ -64,11 +72,13 @@ struct Model {
 
 impl Model {
     fn new(dir: &Path, seed: u64) -> Self {
+        let auto_compact = seed % 2 == 1;
         Self {
-            engine: open_small(dir),
+            engine: open_small(dir, auto_compact),
             expected: Contents::new(),
             snapshot: None,
             rng: Rng(seed),
+            auto_compact,
             window: 0,
             values: 0,
         }
@@ -78,11 +88,11 @@ impl Model {
     fn step(&mut self, dir: &Path) -> String {
         match self.rng.below(100) {
             0..56 => self.write(1),
-            56..59 => {
+            56..59 if !self.auto_compact => {
                 self.snapshot = Some((self.engine.seq, self.expected.clone()));
                 format!("snapshot at {}", self.engine.seq)
             }
-            59 => {
+            56..60 => {
                 self.snapshot = None;
                 "snapshot dropped".to_owned()
             }
@@ -91,13 +101,18 @@ impl Model {
                 self.write(len)
             }
             70..84 => {
+                let compacts = self.auto_compact && !self.engine.memtable.is_empty();
                 self.engine.flush().unwrap();
+                assert!(self.engine.compaction_error().is_none());
+                if compacts {
+                    check_nothing_needs_compacting(&self.engine);
+                }
                 self.window = self.rng.below(NUM_KEYS - WINDOW + 1);
                 "flush".to_owned()
             }
             84..96 => self.compact_some(),
             96..99 => {
-                self.engine = open_small(dir);
+                self.engine = open_small(dir, self.auto_compact);
                 "reopen".to_owned()
             }
             _ => {
@@ -177,10 +192,12 @@ impl Model {
 }
 
 /// Opens the engine in `dir` with small limits
-fn open_small(dir: &Path) -> Engine {
+fn open_small(dir: &Path, auto_compact: bool) -> Engine {
     let (mut engine, _) = Engine::open(dir).unwrap();
     engine.memtable_limit = SMALL_MEMTABLE;
     engine.table_size_target = SMALL_TABLE;
+    engine.picker = Picker::new(SMALL_LEVEL_1);
+    engine.auto_compact = auto_compact;
     engine
 }
 
@@ -302,6 +319,12 @@ fn check_tables(levels: &Levels, at: &str) {
             }
         }
     }
+}
+
+/// Checks that every level is below its limit
+fn check_nothing_needs_compacting(engine: &Engine) {
+    let tables: Vec<_> = engine.sstables.iter().map(|handle| &handle.meta).collect();
+    assert_eq!(Picker::new(SMALL_LEVEL_1).pick(&tables), None);
 }
 
 /// Checks that the tables hold one value per key and no tombstones
