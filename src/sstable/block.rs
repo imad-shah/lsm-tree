@@ -151,7 +151,7 @@ impl Block {
     ///
     /// The offsets are checked here too, so they have to start at 0 and keep going up.
     /// The records themselves are only decoded later, by [`Block::seek`] or
-    /// [`Block::iter`]
+    /// [`Block::record_at`]
     ///
     /// # Errors
     ///
@@ -296,6 +296,7 @@ impl Block {
     }
 
     /// Every record in order, decoded one at a time
+    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = Result<Record, BlockError>> + '_ {
         (0..self.len()).map(|i| self.record_at(i))
     }

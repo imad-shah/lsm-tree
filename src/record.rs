@@ -191,6 +191,7 @@ pub(crate) fn decode_ref(input: &[u8]) -> Result<Option<(RecordRef<'_>, usize)>,
 /// Decodes one record from the start of `input`
 ///
 /// Same as [`decode_ref`], but the record gets its own copy of the key and value
+#[cfg(test)]
 pub(crate) fn decode(input: &[u8]) -> Result<Option<(Record, usize)>, DecodeError> {
     Ok(decode_ref(input)?.map(|(record, consumed)| (record.to_record(), consumed)))
 }

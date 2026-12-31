@@ -62,7 +62,7 @@ pub(crate) enum VersionEditDecodeError {
     /// The bytes ended partway through a field. `needed` is the field's size and `remaining`
     /// is what was left
     Truncated { needed: usize, remaining: usize },
-    /// A tag byte that isn't 1-4. Carries the byte it got
+    /// A tag byte that isn't 1-5. Carries the byte it got
     UnknownTag(u8),
 }
 
