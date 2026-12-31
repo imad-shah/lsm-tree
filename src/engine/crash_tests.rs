@@ -15,6 +15,7 @@
 //!
 //! Each spot is tried with everything in [`Lost`], and with the last write cut in half.
 
+use super::levels::NUM_LEVELS;
 use super::*;
 use crate::disk::crash::{DiskState, Lost};
 use crate::disk::recorder::{DiskOp, op_count, recording};

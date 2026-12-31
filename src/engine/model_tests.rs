@@ -10,6 +10,7 @@
 //! Every run comes from a fixed seed. A failure says which seed and step it was, so running the
 //! test again fails in the same place.
 
+use super::levels::NUM_LEVELS;
 use super::*;
 use std::collections::BTreeMap;
 use tempfile::tempdir;
