@@ -134,6 +134,8 @@ mod crash_tests;
 mod filenames;
 mod levels;
 mod manifest;
+#[cfg(test)]
+mod model_tests;
 mod version_edit;
 mod wal;
 
@@ -948,9 +950,17 @@ impl Engine {
     /// Once a new table reaches `table_size_target`, the next user key starts another one. All
     /// versions of a user key stay in the same table, even if that makes it bigger.
     ///
-    /// The caller has to choose inputs that are safe to move. Leaving out a table in
-    /// `output_level` that overlaps the new ones is caught, and returned as
-    /// [`EngineError::Levels`]
+    /// The caller has to choose inputs that are safe to move. A table can't move below an older
+    /// version of any of its keys, because lookups stop at the first version they find. So these
+    /// have to come along:
+    ///
+    /// - for a table in level 0, every older level 0 table that overlaps it. Each one can make
+    ///   the range bigger, so continue searching until no more join
+    /// - then going down one level at a time, every table that overlaps the range so far. This
+    ///   includes the levels between the inputs and `output_level`
+    ///
+    /// Leaving out an overlapping table in `output_level` is caught, and returned as
+    /// [`EngineError::Levels`]. The others aren't checked, and reads would return old values
     ///
     /// Every file number has to be a live table, and `output_level` can't be 0. That's only
     /// checked in debug builds
