@@ -3,8 +3,11 @@
 //! which ones are leftovers
 //!
 //! It also keeps two counters: the next free file number, and the last seq handed out. A file
-//! number is never handed out twice, even across restarts, so a new table can never land on
-//! top of an old file
+//! number is never handed out twice while the engine is open.
+//!
+//! A restart skips every number that a saved edit used up or that's still on a file. Only numbers
+//! from failed work that was already deleted can come back, so a new table can never land on top
+//! of an old file.
 //!
 //! Once the engine has a WAL, the manifest also saves `log_number`, the oldest WAL recovery
 //! has to replay. A flush moves it forward in the same edit that adds its table, so the
@@ -17,10 +20,11 @@
 //!
 //! Example:
 //! 1. a new folder
-//! 2. a flush that writes table 2 with seqs up to 8
-//! 3. a compaction that rewrites table 2 as table 3
+//! 2. the first write, which creates WAL 2
+//! 3. a flush that writes table 3 with seqs up to 8, and switches to WAL 4
+//! 4. a compaction that rewrites table 3 as table 5
 //!
-//! The manifest file ends up with three edits:
+//! The manifest file ends up with four edits:
 //!
 //! ```text
 //! MANIFEST-000001
@@ -28,14 +32,18 @@
 //! edit  written by  what it says                      live tables after it
 //! 0     open        next file number 2, last seq 0    none
 //!
-//! 1     flush       add table 2                       2
-//!                   next file number 3, last seq 8
+//! 1     write       log number 2                      none
+//!                   next file number 3, last seq 0
 //!
-//! 2     compaction  delete table 2, add table 3       3
-//!                   next file number 4, last seq 8
+//! 2     flush       add table 3, log number 4         3
+//!                   next file number 5, last seq 8
+//!
+//! 3     compaction  delete table 3, add table 5       5
+//!                   next file number 6, last seq 8
 //! ```
 //!
-//! The manifest always takes file number 1, which is why the first table is 2
+//! A new folder's first manifest takes file number 1 and the first WAL takes 2, which is why the
+//! first table is 3.
 //!
 //! Every open starts a new manifest. Its first edit is a snapshot of the whole state, so the
 //! new file doesn't need anything from the old one. A small file called `CURRENT` names the
@@ -43,11 +51,12 @@
 //!
 //! ```text
 //! data folder
-//! ├── CURRENT            "MANIFEST-000004\n"
+//! ├── CURRENT            "MANIFEST-000006\n"
 //! ├── MANIFEST-000001    the old manifest, never read again
-//! ├── MANIFEST-000004    edit 0: add table 3, next file number 5, last seq 8
-//! ├── 000002.sst         not live anymore, safe to delete
-//! └── 000003.sst         live
+//! ├── MANIFEST-000006    edit 0: add table 5, log number 4, next file number 7, last seq 8
+//! ├── 000003.sst         not live anymore, safe to delete if it's still there
+//! ├── 000004.wal         the oldest WAL to replay
+//! └── 000005.sst         live
 //! ```
 //!
 //! When `append` fails, the edit doesn't take effect and the engine keeps running. The next
@@ -269,7 +278,7 @@ impl Manifest {
         })
     }
 
-    /// Hands out the next file number, which is never given out again
+    /// Hands out the next file number, which isn't given out again while the engine is open
     pub(crate) fn take_file_number(&mut self) -> Result<u64, ManifestError> {
         self.state.take_file_number()
     }

@@ -2,7 +2,7 @@
 
 A persistent key-value storage engine built from scratch in Rust, using a [Log-Structured Merge (LSM) tree](https://en.wikipedia.org/wiki/Log-structured_merge-tree) architecture.
 
-Every write gets a sequence number and is kept as a new version, so reads can see the latest data or the data as of an earlier sequence number ([MVCC](https://en.wikipedia.org/wiki/Multiversion_concurrency_control)).
+Every write gets a sequence number and is kept as a new version, so reads can see the latest data or the data as of an earlier sequence number ([MVCC](https://en.wikipedia.org/wiki/Multiversion_concurrency_control)). Old versions don't stay forever. The compactions that run after a flush drop every version that a newer one replaced.
 
 ## File Structure
 
@@ -68,8 +68,14 @@ Every write gets a sequence number and is kept as a new version, so reads can se
 
 ## Testing
 
-Run all tests:
+Run the tests:
 
 ```bash
 cargo test
+```
+
+A few slow ones are skipped by default. To run those too:
+
+```bash
+cargo test -- --include-ignored
 ```

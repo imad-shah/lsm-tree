@@ -45,7 +45,8 @@ pub(crate) const NUM_SHARDS: usize = 16;
 
 /// Says which block this is, across every table in the data folder
 ///
-/// File numbers are never reused, so a key can't end up meaning a different block later
+/// File numbers are never reused while the engine is open, and every open starts with an empty
+/// cache, so a key can't end up meaning a different block later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BlockKey {
     /// The table's file number

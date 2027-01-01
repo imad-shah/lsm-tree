@@ -21,29 +21,32 @@
 //! needs no header or counts, and the decoder reads tags until the bytes run out
 //!
 //! Example: the edit a flush writes after turning keys `banana` to `plum` (seqs 6 to 8) into
-//! table 5. The table is 2300 bytes and the next free file number is 6:
+//! table 5. The table is 2300 bytes, new writes go to WAL 6, and the next free file number is 7:
 //!
 //! ```text
 //! offset  bytes                          meaning
 //! 0       01                             tag 1: next_file_number
-//! 1       06 00 00 00 00 00 00 00        6
+//! 1       07 00 00 00 00 00 00 00        7
 //!
 //! 9       02                             tag 2: last_seq
 //! 10      08 00 00 00 00 00 00 00        8
 //!
-//! 18      04                             tag 4: new file
-//! 19      05 00 00 00 00 00 00 00        number 5
-//! 27      00                             level 0
-//! 28      FC 08 00 00 00 00 00 00        file_size 2300 (0x08FC)
-//! 36      06 00 00 00                    smallest: user key length 6
-//! 40      62 61 6E 61 6E 61              "banana"
-//! 46      06 00 00 00 00 00 00 00        smallest seq 6
-//! 54      04 00 00 00                    largest: user key length 4
-//! 58      70 6C 75 6D                    "plum"
-//! 62      08 00 00 00 00 00 00 00        largest seq 8
-//! 70      06 00 00 00 00 00 00 00        min_seq 6
-//! 78      08 00 00 00 00 00 00 00        max_seq 8
-//! 86      end
+//! 18      05                             tag 5: log_number
+//! 19      06 00 00 00 00 00 00 00        6
+//!
+//! 27      04                             tag 4: new file
+//! 28      05 00 00 00 00 00 00 00        number 5
+//! 36      00                             level 0
+//! 37      FC 08 00 00 00 00 00 00        file_size 2300 (0x08FC)
+//! 45      06 00 00 00                    smallest: user key length 6
+//! 49      62 61 6E 61 6E 61              "banana"
+//! 55      06 00 00 00 00 00 00 00        smallest seq 6
+//! 63      04 00 00 00                    largest: user key length 4
+//! 67      70 6C 75 6D                    "plum"
+//! 71      08 00 00 00 00 00 00 00        largest seq 8
+//! 79      06 00 00 00 00 00 00 00        min_seq 6
+//! 87      08 00 00 00 00 00 00 00        max_seq 8
+//! 95      end
 //! ```
 
 use crate::codec;
@@ -241,7 +244,7 @@ impl VersionEdit {
     /// # Errors
     ///
     /// - [`VersionEditDecodeError::Truncated`] if `bytes` ends partway through a field
-    /// - [`VersionEditDecodeError::UnknownTag`] if a tag byte isn't 1-4
+    /// - [`VersionEditDecodeError::UnknownTag`] if a tag byte isn't 1-5
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, VersionEditDecodeError> {
         let mut input = bytes;
         let mut ve = VersionEdit::default();
@@ -345,6 +348,23 @@ mod tests {
 
         assert_eq!(flush_of_5().encode(), expected);
         assert_eq!(VersionEdit::decode(&expected), Ok(flush_of_5()));
+    }
+
+    #[test]
+    fn a_flush_edit_matches_the_module_doc_example() {
+        let edit = VersionEdit {
+            next_file_number: Some(7),
+            log_number: Some(6),
+            ..flush_of_5()
+        };
+        let bytes = edit.encode();
+        assert_eq!(bytes.len(), 95);
+        assert_eq!(bytes[..9], [1, 7, 0, 0, 0, 0, 0, 0, 0]); // next_file_number = 7
+        assert_eq!(bytes[9..18], [2, 8, 0, 0, 0, 0, 0, 0, 0]); // last_seq = 8
+        assert_eq!(bytes[18..27], [5, 6, 0, 0, 0, 0, 0, 0, 0]); // log_number = 6
+        // the table is the same as in the test above, just 9 bytes later
+        assert_eq!(bytes[27..], flush_of_5().encode()[18..]);
+        assert_eq!(VersionEdit::decode(&bytes), Ok(edit));
     }
 
     #[test]
