@@ -534,6 +534,16 @@ mod tests {
     }
 
     #[test]
+    fn leftover_bytes_without_records_are_bad_offsets() {
+        // one byte no record owns, then a record count of 0
+        let mut bytes = vec![7];
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        fix_crc(&mut bytes);
+        assert!(matches!(Block::decode(bytes), Err(BlockError::BadOffsets)));
+    }
+
+    #[test]
     fn offset_pointing_into_trailer_is_bad_offsets() {
         let mut bytes = three_record_block();
         bytes[78..82].copy_from_slice(&70u32.to_le_bytes());
