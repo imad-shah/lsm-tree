@@ -532,7 +532,7 @@ fn run_with_fault(dir: &Path, steps: &[Step], open: Open, fault: &str) {
             crashes.push((op_count(), allowed.clone()));
         }
 
-        assert!(!faults::is_waiting(), "nothing failed, {fault}");
+        assert!(faults::has_failed(), "nothing failed, {fault}");
         fix_disk();
         if engine.stopped.is_none() {
             put_peach(&mut engine, &mut allowed[0]);

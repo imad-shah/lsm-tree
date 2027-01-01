@@ -34,10 +34,13 @@ struct Plan {
 thread_local! {
     /// `None` while the disk works
     static PLAN: Cell<Option<Plan>> = const { Cell::new(None) };
+    /// Whether a change has failed since the last [`break_disk`]
+    static HAS_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Lets `working` more changes through and fails the next one, or every later one if it's `lasting`
 pub(crate) fn break_disk(working: usize, fault: Fault, lasting: bool) {
+    HAS_FAILED.set(false);
     PLAN.set(Some(Plan {
         working,
         fault,
@@ -50,9 +53,9 @@ pub(crate) fn fix_disk() {
     PLAN.set(None);
 }
 
-/// Whether a change still has to fail, or keeps failing
-pub(crate) fn is_waiting() -> bool {
-    PLAN.get().is_some_and(|plan| plan.working > 0)
+/// Whether a change has failed since the last [`break_disk`]. Fixing the disk doesn't reset it.
+pub(crate) fn has_failed() -> bool {
+    HAS_FAILED.get()
 }
 
 /// Decides how the next change goes. Every change calls this before it does anything
@@ -68,6 +71,7 @@ pub(super) fn start() -> Result<Planned> {
         PLAN.set(Some(plan));
         return Ok(Planned(None));
     }
+    HAS_FAILED.set(true);
     if !plan.lasting {
         fix_disk();
     }
@@ -100,4 +104,32 @@ impl Planned {
 
 fn error() -> Error {
     Error::new(ErrorKind::StorageFull, "made to fail by a test")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fault, break_disk, fix_disk, has_failed};
+    use crate::disk::sync_dir;
+    use tempfile::tempdir;
+
+    #[test]
+    fn a_fault_only_counts_once_a_change_fails() {
+        let dir = tempdir().unwrap();
+        for lasting in [false, true] {
+            break_disk(2, Fault::NotDone, lasting);
+            sync_dir(dir.path()).unwrap();
+            sync_dir(dir.path()).unwrap();
+            // the next change would fail, but there hasn't been one yet
+            assert!(!has_failed(), "lasting: {lasting}");
+
+            sync_dir(dir.path()).unwrap_err();
+            assert!(has_failed(), "lasting: {lasting}");
+            fix_disk();
+            assert!(has_failed(), "lasting: {lasting}");
+        }
+
+        break_disk(0, Fault::NotDone, false);
+        assert!(!has_failed(), "left over from the last plan");
+        fix_disk();
+    }
 }
