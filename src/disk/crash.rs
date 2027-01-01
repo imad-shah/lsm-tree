@@ -383,6 +383,14 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .map(|path| (path.clone(), fs::read(path).unwrap()))
             .collect();
-        assert_eq!(disk.after_crash(Lost::Nothing), real);
+        // a crash can't lose anything in `LOCK`, so it doesn't matter if it was recorded
+        let without_lock = |mut files: BTreeMap<PathBuf, Vec<u8>>| {
+            files.remove(&dir.path().join("LOCK"));
+            files
+        };
+        assert_eq!(
+            without_lock(disk.after_crash(Lost::Nothing)),
+            without_lock(real)
+        );
     }
 }

@@ -594,7 +594,7 @@ fn check_no_leftovers(engine: &Engine, fault: &str) {
             Some(FileKind::SsTable(n)) => engine.sstables.iter().any(|h| h.meta.file_number == n),
             Some(FileKind::Wal(n)) => engine.manifest.log_number().is_some_and(|log| n >= log),
             Some(FileKind::Manifest(n)) => n == engine.manifest.manifest_number(),
-            Some(FileKind::Current) => true,
+            Some(FileKind::Current | FileKind::Lock) => true,
             Some(FileKind::CurrentTemp) | None => false,
         };
         assert!(needed, "{name} was left behind after {fault}");

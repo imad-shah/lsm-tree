@@ -147,16 +147,20 @@ struct ScanResult {
 impl Manifest {
     /// Attempts to open the manifest in `dir`
     ///
-    /// If `dir` is missing, it's created and synced into its parent folder. A `dir` from an earlier run gives back all of its
-    /// metadata: live tables, file number counter, and last sequence. Regardless, this writes
-    /// into a brand new manifest and makes `CURRENT` point at it
+    /// `dir` has to exist already, and the caller has to have it locked. Opening it switches
+    /// `CURRENT`, which would cut off an engine that's still using the old manifest
+    ///
+    /// A `dir` from an earlier run gives back all of its metadata: live tables, file number
+    /// counter, and last sequence. Regardless, this writes into a brand new manifest and makes
+    /// `CURRENT` point at it
     ///
     /// If a crash cut the old manifest's last edit short, [`ManifestOpen::torn_tail`] says
     /// where
     ///
     /// # Errors
     ///
-    /// - [`ManifestError::Io`] if the folder or a file in it can't be read or written
+    /// - [`ManifestError::Io`] if the folder is missing, or it or a file in it can't be read or
+    ///   written
     /// - [`ManifestError::MissingCurrent`] if the folder has tables but no `CURRENT`. Starting
     ///   fresh there would lose track of every table
     /// - [`ManifestError::BadCurrent`] if `CURRENT` doesn't hold a manifest name and a newline
@@ -166,8 +170,6 @@ impl Manifest {
     ///   last edit
     /// - [`ManifestError::Decode`] if a record reads back fine but isn't a valid edit
     pub(crate) fn open(dir: &Path) -> Result<ManifestOpen, ManifestError> {
-        // make sure the folder exists
-        super::create_dir_synced(dir)?;
         // check which numbers are taken, and if there are tables
         let scan = Manifest::scan(dir)?;
         // rebuild the state from the manifest, if there is one
@@ -604,14 +606,6 @@ mod tests {
         assert_eq!(names_in(dir.path()), ["CURRENT", "MANIFEST-000001"]);
         assert_eq!(read_current(dir.path()), "MANIFEST-000001\n");
         assert_eq!(manifest.manifest_number(), 1);
-    }
-
-    #[test]
-    fn open_creates_the_dir_if_it_is_missing() {
-        let dir = tempdir().unwrap();
-        let db = dir.path().join("data").join("db");
-        Manifest::open(&db).unwrap();
-        assert_eq!(names_in(&db), ["CURRENT", "MANIFEST-000001"]);
     }
 
     #[test]

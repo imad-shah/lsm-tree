@@ -1,4 +1,5 @@
-//! Every change the engine makes to the disk goes through here
+//! Every change the engine makes to the disk goes through here, except for creating its empty `LOCK`
+//! file
 //!
 //! [`DiskFile`] writes and syncs one file. The functions change names in a folder, or sync
 //! something that isn't open for writing.

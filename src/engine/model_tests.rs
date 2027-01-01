@@ -113,6 +113,8 @@ impl Model {
             }
             84..96 => self.compact_some(),
             96..99 => {
+                // swapped for an empty engine first, since the old one has `dir` locked
+                self.engine = open_small(tempdir().unwrap().path(), self.auto_compact);
                 self.engine = open_small(dir, self.auto_compact);
                 "reopen".to_owned()
             }

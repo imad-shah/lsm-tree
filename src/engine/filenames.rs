@@ -7,6 +7,7 @@
 //! manifest    MANIFEST- + number      MANIFEST-000003
 //! current     CURRENT                 CURRENT
 //! temp        CURRENT.tmp             CURRENT.tmp
+//! lock        LOCK                    LOCK
 //! ```
 //!
 //! Numbers are padded with zeros to 6 digits, so a folder listing shows them in number order.
@@ -20,6 +21,8 @@
 pub(crate) const CURRENT: &str = "CURRENT";
 /// Where a new `CURRENT` is written before it's renamed over the old one
 pub(crate) const CURRENT_TEMP: &str = "CURRENT.tmp";
+/// The file an open engine holds a lock on. It's empty, and never deleted
+pub(crate) const LOCK: &str = "LOCK";
 
 /// Which engine file a name belongs to, from [`parse`]
 #[derive(Debug, PartialEq, Eq)]
@@ -32,6 +35,8 @@ pub(crate) enum FileKind {
     Current,
     /// The [`CURRENT_TEMP`] file, which a crash can leave behind
     CurrentTemp,
+    /// The [`LOCK`] file
+    Lock,
     /// A WAL, with its file number
     Wal(u64),
 }
@@ -58,6 +63,9 @@ pub(crate) fn parse(name: &str) -> Option<FileKind> {
     }
     if name == CURRENT_TEMP {
         return Some(FileKind::CurrentTemp);
+    }
+    if name == LOCK {
+        return Some(FileKind::Lock);
     }
     if let Some(digits) = name.strip_suffix(".sst") {
         let n = digits.parse().ok()?;
@@ -96,6 +104,7 @@ mod tests {
         assert_eq!(parse("1234567.sst"), Some(FileKind::SsTable(1_234_567)));
         assert_eq!(parse("CURRENT"), Some(FileKind::Current));
         assert_eq!(parse("CURRENT.tmp"), Some(FileKind::CurrentTemp));
+        assert_eq!(parse("LOCK"), Some(FileKind::Lock));
     }
 
     #[test]
@@ -135,6 +144,8 @@ mod tests {
             "MANIFEST-000004.sst",
             "CURRENT.tmp2",
             "current",
+            "lock",
+            "LOCK.tmp",
             // one more than u64::MAX
             "18446744073709551616.sst",
         ] {

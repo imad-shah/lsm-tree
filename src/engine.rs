@@ -31,6 +31,8 @@
 //! or a crash. It opens every table the manifest lists, picks the seq counter up where the
 //! manifest left it, replays the WALs into the memtable, and deletes the leftovers.
 //!
+//! Before any of that it locks the folder, so a second engine can't open it at the same time
+//!
 //! Replay also checks that no seqs are skipped between batches. A gap means a WAL is missing
 //! or damaged, so the open fails and nothing gets deleted
 //!
@@ -49,6 +51,7 @@
 //! CURRENT                  names the manifest open just started
 //! MANIFEST-000001          the old manifest, deleted once its edits are replayed
 //! MANIFEST-000007          the new manifest, kept
+//! LOCK                     locked before anything else, kept
 //! any_other_file.txt       not the engine's, ignored
 //! ```
 //!
@@ -82,12 +85,12 @@ use crate::sstable::{
 use crate::visible::Visible;
 use crate::write_batch::{WriteBatch, WriteBatchDecodeError};
 use compaction::TABLE_SIZE_TARGET;
-use filenames::{FileKind, table_name, wal_name};
+use filenames::{FileKind, LOCK, table_name, wal_name};
 use levels::{Levels, LevelsError};
 use manifest::{Manifest, ManifestError, ManifestOpen};
 use picker::{LEVEL_1_SIZE_TARGET, Picker};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -145,6 +148,11 @@ pub(crate) struct Engine {
     auto_compact: bool,
     /// See [`Engine::compaction_error`]
     compaction_error: Option<EngineError>,
+    /// The open `LOCK` file, which keeps the folder locked until it's dropped
+    ///
+    /// Fields are dropped from top to bottom, so this stays last. That way everything else is
+    /// closed before another engine can get in
+    _lock: File,
 }
 
 /// One table the engine reads from
@@ -167,6 +175,8 @@ pub(crate) struct SsTableHandle {
 /// Errors from opening, reading, flushing, and compacting
 #[derive(Debug)]
 pub(crate) enum EngineError {
+    /// Another engine has the data folder open, in this process or a different one
+    Locked,
     /// A table couldn't be opened or read. A corrupt block shows up here too, so it can't
     /// be mistaken for a missing key
     Read(SsTableReaderError),
@@ -323,13 +333,18 @@ impl Engine {
     /// are left alone. Cleanup never stops the open. A file that can't be deleted, or a folder
     /// that can't be listed, ends up in [`OpenOutcome::cleanup_failures`] instead
     ///
+    /// Only one engine can have a folder open at a time. The folder stays locked until the engine
+    /// is dropped or its process ends, even if it crashes. An open that fails doesn't keep it locked
+    ///
     /// # Errors
     ///
+    /// - [`EngineError::Locked`] if another engine has the folder open. Nothing in the folder
+    ///   changes, so the other engine isn't affected
     /// - [`EngineError::Manifest`] if the manifest can't be opened, see [`Manifest::open`]
     /// - [`EngineError::MissingTable`] if a live table isn't in the folder
     /// - [`EngineError::WrongTableSize`] if a live table isn't the size the manifest saved
-    /// - [`EngineError::Io`] if a live table's size can't be checked, or the WALs can't be
-    ///   listed or synced
+    /// - [`EngineError::Io`] if the folder can't be created or locked, a live table's size can't be
+    ///   checked, or the WALs can't be listed or synced
     /// - [`EngineError::Read`] if a live table can't be opened
     /// - [`EngineError::Levels`] if the live tables don't fit into levels
     /// - [`EngineError::MissingWal`] if the WAL at `log_number` isn't in the folder
@@ -339,6 +354,10 @@ impl Engine {
     ///
     /// When a table or a WAL fails to open, nothing gets deleted
     pub(crate) fn open(dir: &Path) -> Result<(Self, OpenOutcome), EngineError> {
+        // make sure the folder exists
+        create_dir_synced(dir)?;
+        // nothing else in the folder is safe to touch before this
+        let lock = Engine::lock_dir(dir)?;
         let mut sstables = Vec::new();
         let ManifestOpen {
             manifest,
@@ -365,6 +384,7 @@ impl Engine {
             picker: Picker::new(LEVEL_1_SIZE_TARGET),
             auto_compact: true,
             compaction_error: None,
+            _lock: lock,
         };
         let mut torn_wals = Vec::new();
         let mut prev = None;
@@ -393,6 +413,29 @@ impl Engine {
             cleanup_failures,
         };
         Ok((eng, outcome))
+    }
+
+    /// Locks the data folder, and returns the file that keeps it locked until it's dropped.
+    ///
+    /// The lock is on the open file. A `LOCK` that's just sitting in the folder means nothing, so
+    /// it's reused.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::Locked`] if another engine has the folder locked
+    /// - [`EngineError::Io`] if the file can't be opened or locked for another reason
+    fn lock_dir(dir: &Path) -> Result<File, EngineError> {
+        // this skips `disk` and is never synced, since a crash that loses an empty file is fine
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCK))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(EngineError::Locked),
+            Err(TryLockError::Error(e)) => Err(EngineError::Io(e)),
+        }
     }
 
     /// The file numbers of every WAL in the data folder, smallest first
@@ -551,7 +594,7 @@ impl Engine {
                 FileKind::Manifest(n) => n < self.manifest.manifest_number(),
                 FileKind::Wal(n) => self.manifest.log_number().is_some_and(|first| n < first),
                 FileKind::CurrentTemp => true,
-                FileKind::Current => false,
+                FileKind::Current | FileKind::Lock => false,
             };
             if is_leftover {
                 leftover.push(self.dir.join(&name));
@@ -1147,11 +1190,12 @@ mod tests {
         eng.manifest.append(edit, eng.seq).unwrap();
     }
 
-    /// The names of every file in `dir`, sorted
+    /// The names of every file in `dir` except `LOCK`, sorted
     fn names_in(dir: &TempDir) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != filenames::LOCK)
             .collect();
         names.sort();
         names
@@ -2388,7 +2432,7 @@ mod tests {
             Err(EngineError::Manifest(ManifestError::MissingCurrent))
         ));
         assert_eq!(fs::read(wal).unwrap(), b"keep me");
-        assert_eq!(fs::read_dir(path).unwrap().count(), 1);
+        assert_eq!(names_in(&dir), ["000002.wal"]);
     }
 
     #[test]
@@ -3239,5 +3283,142 @@ mod tests {
         assert_eq!(eng.seq, 2);
         assert_eq!(scan_at(&eng, 2), [kv(b"a", b"1"), kv(b"c", b"3")]);
         assert_eq!(eng.get(b"b").unwrap(), None);
+    }
+
+    #[test]
+    fn open_creates_the_folder_if_it_is_missing() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("data").join("db");
+        let (mut eng, _) = Engine::open(&db).unwrap();
+        eng.put(b"10".to_vec(), b"red".to_vec()).unwrap();
+        drop(eng);
+        let (eng, _) = Engine::open(&db).unwrap();
+        assert_eq!(eng.get(b"10").unwrap(), Some(b"red".to_vec()));
+    }
+
+    /// Every file in `dir` with its bytes
+    fn files_in(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn lock_refuses_a_second_open_and_the_first_engine_keeps_its_writes() {
+        let (dir, mut eng) = open_engine();
+        let second = Engine::open(dir.path()).err();
+        assert!(matches!(second, Some(EngineError::Locked)), "{second:?}");
+
+        eng.put(b"10".to_vec(), b"red".to_vec()).unwrap();
+        drop(eng);
+        let (eng, _) = reopen(&dir);
+        assert_eq!(eng.get(b"10").unwrap(), Some(b"red".to_vec()));
+    }
+
+    #[test]
+    fn lock_refused_open_changes_nothing_in_the_folder() {
+        let (dir, mut eng) = open_engine();
+        eng.put(b"10".to_vec(), b"red".to_vec()).unwrap();
+        eng.flush().unwrap();
+        eng.put(b"20".to_vec(), b"green".to_vec()).unwrap();
+        // an open that got further than it should would delete this
+        fs::write(table(&dir, 900), b"leftover").unwrap();
+
+        let before = files_in(dir.path());
+        let second = Engine::open(dir.path()).err();
+        assert!(matches!(second, Some(EngineError::Locked)), "{second:?}");
+        assert!(files_in(dir.path()) == before, "the folder changed");
+    }
+
+    #[test]
+    fn lock_is_released_on_drop_but_the_file_stays() {
+        let (dir, eng) = open_engine();
+        drop(eng);
+        for _ in 0..3 {
+            assert!(dir.path().join(filenames::LOCK).exists());
+            let (eng, _) = reopen(&dir);
+            drop(eng);
+        }
+        assert!(dir.path().join(filenames::LOCK).exists());
+    }
+
+    #[test]
+    fn lock_file_left_by_a_crash_does_not_block_an_open() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(filenames::LOCK), b"").unwrap();
+        let (mut eng, outcome) = Engine::open(dir.path()).unwrap();
+        assert!(outcome.cleanup_failures.is_empty());
+        eng.put(b"10".to_vec(), b"red".to_vec()).unwrap();
+    }
+
+    #[test]
+    fn lock_is_released_when_an_open_fails() {
+        let (dir, eng) = open_engine();
+        drop(eng);
+        let current = dir.path().join(filenames::CURRENT);
+        let good = fs::read(&current).unwrap();
+        fs::write(&current, b"nonsense").unwrap();
+        for _ in 0..2 {
+            let failed = Engine::open(dir.path()).err();
+            assert!(
+                matches!(
+                    failed,
+                    Some(EngineError::Manifest(ManifestError::BadCurrent))
+                ),
+                "{failed:?}"
+            );
+        }
+        fs::write(&current, good).unwrap();
+        reopen(&dir);
+    }
+
+    #[test]
+    fn lock_only_covers_its_own_folder() {
+        let (_first_dir, mut first) = open_engine();
+        let (_second_dir, mut second) = open_engine();
+        first.put(b"10".to_vec(), b"red".to_vec()).unwrap();
+        second.put(b"10".to_vec(), b"green".to_vec()).unwrap();
+        assert_eq!(first.get(b"10").unwrap(), Some(b"red".to_vec()));
+        assert_eq!(second.get(b"10").unwrap(), Some(b"green".to_vec()));
+    }
+
+    #[test]
+    fn lock_notices_the_same_folder_under_another_path() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+        let (_eng, _) = Engine::open(&path).unwrap();
+        let second = Engine::open(&path.join("..").join("db")).err();
+        assert!(matches!(second, Some(EngineError::Locked)), "{second:?}");
+    }
+
+    #[test]
+    fn lock_lets_exactly_one_of_many_opens_win_on_a_new_folder() {
+        const THREADS: usize = 8;
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("new/db");
+            let start = std::sync::Barrier::new(THREADS);
+            // the engines are kept until every thread is done, so a late one can't win too
+            let opens: Vec<_> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            Engine::open(&path).map(|(eng, _)| eng)
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let winners = opens.iter().filter(|open| open.is_ok()).count();
+            assert_eq!(winners, 1, "round {round}");
+            for err in opens.iter().filter_map(|open| open.as_ref().err()) {
+                assert!(matches!(err, EngineError::Locked), "round {round}: {err:?}");
+            }
+        }
     }
 }
